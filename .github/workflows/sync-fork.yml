@@ -1,0 +1,28 @@
+name: Sync fork
+
+on:
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sync-fork-develop
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'jhjhajh/VocsCode' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Sync develop from upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Actions expression comparisons are case-insensitive; require the exact ref.
+          if [ "$GITHUB_REPOSITORY" = 'jhjhajh/VocsCode' ] && [ "$GITHUB_REF" = 'refs/heads/develop' ]; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=develop
+          fi

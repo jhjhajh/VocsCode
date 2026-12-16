@@ -1,17 +1,16 @@
 /** Claude Agent SDK adapter: streaming query() turns, canUseTool approvals and file-change hooks, normalized to SessionEvents. */
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import {
-  query,
-  type CanUseTool,
-  type HookCallback,
-  type ModelUsage,
-  type Options,
-  type PermissionResult,
-  type Query,
-  type SDKMessage,
-  type SDKUserMessage,
-  type SlashCommand
+import type {
+  CanUseTool,
+  HookCallback,
+  ModelUsage,
+  Options,
+  PermissionResult,
+  Query,
+  SDKMessage,
+  SDKUserMessage,
+  SlashCommand
 } from '@anthropic-ai/claude-agent-sdk';
 import { isBuiltinReadOnlyMcpName } from '../../shared/builtin-tools';
 import { fastModeSupport } from '../../shared/fast-mode';
@@ -56,6 +55,8 @@ import { ClaudeUsageTracker } from './claude-usage';
 import { reportHarnessCommands } from './commands';
 import { gateAction, OPTIONS_ALLOW_DENY, PLAN_MODE_DENIAL, requiresPathApproval, type GateVerdict } from './permissions';
 import { sessionAppendPrompt } from './system-prompt';
+import { ClaudePlan } from './claude-plan';
+import { formatToolTitle, type PlanEntry } from './tool-presentation';
 import type { HarnessAdapter, HarnessContext } from './types';
 
 export { claudeHarnessCommands, claudeProjectInstructions, claudeProviderEnv, claudeProviderFor, listClaudeModels, resolveClaudeProviderEnv };
@@ -95,6 +96,8 @@ export class ClaudeAdapter implements HarnessAdapter {
   private currentAssistant: { id: string; text: string; thinking: string } | null = null;
   private toolItems = new Map<string, Extract<TranscriptItem, { kind: 'tool' }>>();
   private fileSnapshots = new Map<string, string | null>();
+  private currentPlanId: string | null = null;
+  private readonly plan = new ClaudePlan();
   private turnStartedAt = 0;
   private readonly usage: ClaudeUsageTracker;
   private started = false;
@@ -241,6 +244,7 @@ export class ClaudeAdapter implements HarnessAdapter {
       } else this.ctx.log('warn', `[claude] ${kind.label} gateway MCP unavailable; skipping it for this launch`);
     }
     try {
+      const { query } = await import('@anthropic-ai/claude-agent-sdk');
       this.q = query({ prompt: this.input, options });
     } catch (error) {
       await this.gatewayBridges.closeAll();
@@ -468,6 +472,7 @@ export class ClaudeAdapter implements HarnessAdapter {
               kind: 'tool',
               ts: Date.now(),
               name: block.name,
+              title: formatToolTitle(block.name, input),
               hint: toolHint(block.name),
               input,
               summary: summarizeInput(input),
@@ -484,6 +489,7 @@ export class ClaudeAdapter implements HarnessAdapter {
             }
             this.toolItems.set(block.id, item);
             this.ctx.emit({ type: 'item.upsert', item });
+            if (!msg.parent_tool_use_id) this.emitPlan(this.plan.start(block.id, block.name, input));
             // A tool call closes the current text bubble so the next text starts fresh below the tool card.
             if (!msg.parent_tool_use_id) this.finishAssistant(msg.message.model);
           }
@@ -501,7 +507,12 @@ export class ClaudeAdapter implements HarnessAdapter {
           // notification instead. Only spawning calls are tracked, so this is a no-op for the rest.
           // The result text goes with it: a spawn the CLI refused never runs, so this is the only
           // place the reason it refused can be read from.
-          else this.subagents.onCallResult(block.tool_use_id, !!block.is_error, output);
+          else {
+            this.subagents.onCallResult(block.tool_use_id, !!block.is_error, output);
+            const entries = this.plan.finish(block.tool_use_id, output, !!block.is_error);
+            // A result may correct an existing preview but must never open a new card.
+            if (this.currentPlanId) this.emitPlan(entries);
+          }
           const item = this.toolItems.get(block.tool_use_id);
           if (!item) continue;
           item.output = output;
@@ -530,6 +541,9 @@ export class ClaudeAdapter implements HarnessAdapter {
         }
         const interrupted = turnMsg.terminal_reason === 'aborted_streaming' || turnMsg.terminal_reason === 'aborted_tools';
         const status = interrupted ? 'interrupted' : isError ? 'failed' : 'completed';
+        const reconciled = this.plan.endTurn(status !== 'completed');
+        if (this.currentPlanId) this.emitPlan(reconciled);
+        this.currentPlanId = null;
         // The turn is as long as the app watched it, the way every other harness reports it and the
         // way the Usage panel reads "turn wall time". The SDK's `duration_ms` measures the CLI's own
         // agent loop and drops the wall time a subagent fan-out spends working (9.2s reported against
@@ -556,6 +570,12 @@ export class ClaudeAdapter implements HarnessAdapter {
       default:
         return;
     }
+  }
+
+  private emitPlan(entries: PlanEntry[] | undefined): void {
+    if (!entries || (!entries.length && !this.currentPlanId)) return;
+    const id = this.currentPlanId ?? (this.currentPlanId = shortId('plan_'));
+    this.ctx.emit({ type: 'item.upsert', item: { id, kind: 'plan', ts: Date.now(), entries } });
   }
 
   private handleSystem(msg: Extract<SDKMessage, { type: 'system' }>, q: Query): void {

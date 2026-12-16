@@ -9,6 +9,7 @@
  * No runtime dependencies and no imports outside this folder: the stdio MCP server script loads
  * this file too.
  */
+import { FRONTMATTER_DIALECTS, splitFrontmatter } from './frontmatter';
 
 /** Where a project's working wiki lives, relative to a project root or worktree. */
 export const KNOWLEDGE_DIR = '.vocs-code/wiki';
@@ -433,14 +434,13 @@ function parseInlineList(value: string): string[] {
  */
 export function parseFrontmatter(text: string): { raw: Record<string, unknown>; body: string } | null {
   const normalized = text.replace(/\r\n/g, '\n');
-  if (!normalized.startsWith('---\n')) return null;
-  const end = normalized.indexOf('\n---', 4);
-  if (end < 0) return null;
+  const block = splitFrontmatter(normalized, FRONTMATTER_DIALECTS.knowledge);
+  if (!block) return null;
   const raw: Record<string, unknown> = {};
   let key: string | null = null;
   let item: Record<string, string> | null = null;
   let list: unknown[] | null = null;
-  for (const line of normalized.slice(4, end).split('\n')) {
+  for (const line of block.frontmatter.split('\n')) {
     if (!line.trim() || line.trimStart().startsWith('#')) continue;
     const indent = line.length - line.trimStart().length;
     const trimmed = line.trim();
@@ -481,7 +481,7 @@ export function parseFrontmatter(text: string): { raw: Record<string, unknown>; 
     }
   }
   // Trailing whitespace is not content: it keeps parse(serialize(page)) === page.
-  const body = normalized.slice(end + 4).replace(/^\n+/, '').replace(/\s+$/, '');
+  const body = normalized.slice(block.fenceEnd).replace(/^\n+/, '').replace(/\s+$/, '');
   return { raw, body };
 }
 
@@ -720,14 +720,14 @@ export function renderKnowledgeDigest(pages: KnowledgePageSummary[], opts: { pro
     return (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '');
   });
   const max = opts.maxChars ?? 2400;
-  const lines: string[] = [`# Project knowledge — ${opts.projectName}`, '', `Curated understanding of this project (what it means, why it is built this way, what must stay true). It is not the current implementation — use GitNexus and the code for that. Explicit project rules (AGENTS.md) outrank everything here.`, ''];
+  const lines: string[] = [`# Project knowledge — ${opts.projectName}`, '', `Project intent and invariants. AGENTS.md takes precedence. Check GitNexus and code for current behavior.`, ''];
   for (const page of ranked) {
     const claim = page.claim ? ` — ${page.claim}` : '';
     const line = `- [${page.kind}] ${page.title}${claim} (${page.path})`;
     if (lines.join('\n').length + line.length > max) break;
     lines.push(line);
   }
-  lines.push('', `Call knowledge_search for detail, knowledge_read for one page, and knowledge_propose after discovering something durable. Working wiki: ${opts.wikiDir}`);
+  lines.push('', `Use knowledge_search and knowledge_read. For durable findings use knowledge_record (draft:true) if available, otherwise knowledge_propose. Working wiki: ${opts.wikiDir}`);
   const text = lines.join('\n');
   return text.length > max + 400 ? null : text;
 }

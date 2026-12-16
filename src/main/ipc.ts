@@ -2,6 +2,8 @@
 import { BrowserWindow, app, dialog, ipcMain, shell } from 'electron';
 import { z } from 'zod';
 import { isBotsChannel } from '../shared/bots';
+import { isPrMergeChannel, PUSH_CHANNELS } from '../shared/ipc';
+import type { ScriptedBotRunner } from './bots/scripted-seam';
 import { isIntelligenceOwnerRequest } from '../shared/intelligence';
 import { KEEP_AWAKE_CHANNEL } from '../shared/keep-awake';
 import type { KeepAwake } from './keep-awake';
@@ -21,7 +23,35 @@ import type { DesktopFocusTracker } from './desktop-focus';
 import type { UpdateService } from './updater';
 import type { GitnexusIndexer } from './mcp';
 import type { AppInstructions } from './app-instructions';
+import type { ModelCatalogCache } from './model-catalog-cache';
 import type { VocsAccountBroker } from './vocs-account';
+
+/**
+ * The frame half of desktop ownership: operations only the desktop window's main frame may send.
+ * Returns the refusal message, or undefined when any renderer frame may call. The actor half is
+ * `desktopOwnerRefusal` in handlers.ts; the two are classified separately on purpose and
+ * tests/owner-gating-lockstep.test.ts keeps them in step. Shared Skills also requires the trusted
+ * desktop document, not just the desktop main frame.
+ */
+const SHARED_SKILLS_OWNER_REFUSAL = 'Shared skills require the local desktop owner in the trusted desktop page.';
+
+export function frameOwnerRefusal(channel: string, req: unknown): string | undefined {
+  if (isPrMergeChannel(channel)) return 'PR merging requires the local desktop owner in the trusted desktop page.';
+  if (isBotsChannel(channel)) return 'Vocs Bots requires the local desktop owner in the trusted desktop page.';
+  if (channel.startsWith('sharedSkills:')) return SHARED_SKILLS_OWNER_REFUSAL;
+  if (isIntelligenceOwnerRequest(channel, req)) return 'Intelligence settings and memory management require the local desktop owner.';
+  if (channel.startsWith('vocsAccount:')) return 'Vocs account sign-in requires the local desktop owner.';
+  if (channel.startsWith('housekeep:')) return 'Housekeep requires the local desktop owner.';
+  if (channel.startsWith('skillPack:')) return 'Playbook skill sync requires the local desktop owner.';
+  if (channel === 'harness:login') return 'Harness sign-in requires the local desktop owner.';
+  if (channel.startsWith('subscriptions:')) return 'Subscription usage requires the local desktop owner.';
+  if (channel === 'fs:writeText') return 'Saving workspace text requires the local desktop owner.';
+  if (channel === 'desktop:setFocus' || channel === 'desktop:setVisible') return 'Updating desktop focus requires the local desktop owner.';
+  if (channel === 'analytics:refreshPullRequests') return 'PR analytics refresh requires the local desktop owner.';
+  if (channel === 'pi:firstPromptCommands') return 'Local Pi command discovery requires the local desktop owner.';
+  if (channel.startsWith('control:')) return 'External control grants require the local desktop owner.';
+  return undefined;
+}
 
 export interface IpcDeps {
   /** Vocs account broker built by index.ts with the OS vault; the registry builds a memory-only one otherwise. */
@@ -45,24 +75,21 @@ export interface IpcDeps {
   gitnexusIndexer?: GitnexusIndexer;
   /** The app's own instruction layer, shared with the session manager. */
   appInstructions?: AppInstructions;
-  /** Remote access host (docs/REMOTE-ACCESS.md), wired in index.ts. */
+  /** The relay connection for MCP control and the analytics dashboard, wired in index.ts. */
   remote?: RemoteHost;
   control?: HandlerDeps['control'];
   localControl?: HandlerDeps['localControl'];
   /** Exact trusted renderer document for local-control, Vocs Bots and Shared Skills actions (fragment ignored). */
   localControlDocument?: string;
-  /** Where the desktop window is looking, mirrored to paired browsers; wired in index.ts. */
+  /** Where the desktop window is looking; wired in index.ts. */
   desktopFocus?: DesktopFocusTracker;
-  /** P4 offline mirror: synced/cleared when the desktop's mirror policy changes. */
-  remoteMirror?: { sync(): void; disable(): void };
   analyticsSync?: { sharingChanged(): Promise<unknown> };
   /** In-app auto-update (issue #198); present only in packaged builds. */
   updater?: UpdateService;
   /** Every process the app started (the Processes panel), wired in index.ts. */
   processes?: HandlerDeps['processes'];
   skillPack?: HandlerDeps['skillPack'];
-  /** Extra push sink for non-window clients (the localhost web server today, the relay later). */
-  broadcast?: (channel: string, payload: unknown) => void;
+  modelCatalog?: ModelCatalogCache;
   getWindow: () => BrowserWindow | null;
   log: (level: 'debug' | 'info' | 'warn' | 'error', message: string) => void;
 }
@@ -135,7 +162,11 @@ function desktopBridge(deps: IpcDeps): DesktopBridge {
   };
 }
 
-export function registerIpc(deps: IpcDeps): HandlerRegistry {
+export function registerIpc(deps: IpcDeps, scripted?: ScriptedBotRunner): HandlerRegistry {
+  const trustedDocument = (contents: BrowserWindow['webContents']) => {
+    const frame = contents.mainFrame;
+    return frame && !frame.detached && !!deps.localControlDocument && frame.url.split('#', 1)[0] === deps.localControlDocument;
+  };
   const registry = createHandlerRegistry({
     vocsAccount: deps.vocsAccount,
     settings: deps.settings,
@@ -156,44 +187,31 @@ export function registerIpc(deps: IpcDeps): HandlerRegistry {
     control: deps.control,
     localControl: deps.localControl,
     desktopFocus: deps.desktopFocus,
-    remoteMirror: deps.remoteMirror,
     analyticsSync: deps.analyticsSync,
     updater: deps.updater,
     processes: deps.processes,
     skillPack: deps.skillPack,
+    modelCatalog: deps.modelCatalog,
     log: deps.log,
-    push: (channel, payload) => {
-      pushToRenderer(deps.getWindow(), channel, payload);
-      deps.broadcast?.(channel, payload);
-    },
+    push: (channel, payload) => pushToRenderer(deps.getWindow(), channel, payload),
     desktop: desktopBridge(deps)
+  }, scripted, (event) => {
+    const window = deps.getWindow();
+    if (window && !window.isDestroyed() && trustedDocument(window.webContents)) pushToRenderer(window, PUSH_CHANNELS.botsSessionEvent, event);
   });
   for (const channel of registry.channels()) ipcMain.handle(channel, (event, req: unknown) => {
-    const intelligenceOwner = isIntelligenceOwnerRequest(channel, req);
-    const subscriptionOwner = channel.startsWith('subscriptions:');
-    const botsOwner = isBotsChannel(channel);
-    if (botsOwner || channel.startsWith('sharedSkills:')) {
+    const ownerRefusal = frameOwnerRefusal(channel, req);
+    if (ownerRefusal) {
       const contents = deps.getWindow()?.webContents;
       const frame = event.senderFrame;
-      if (!contents || event.sender !== contents || !frame || frame !== contents.mainFrame || frame.detached ||
-          !deps.localControlDocument || frame.url.split('#', 1)[0] !== deps.localControlDocument) {
-        throw new Error(`${botsOwner ? 'Vocs Bots' : 'Shared skills'} requires the local desktop owner in the trusted desktop page.`);
+      const trustedPageOwner = isBotsChannel(channel) || isPrMergeChannel(channel) || channel.startsWith('sharedSkills:');
+      const requiresAttachedFrame = trustedPageOwner || channel.startsWith('subscriptions:');
+      if (!contents || event.sender !== contents || frame !== contents.mainFrame || requiresAttachedFrame && (!frame || frame.detached)) {
+        throw new Error(ownerRefusal);
       }
-    }
-    if (intelligenceOwner || subscriptionOwner || channel.startsWith('control:') || channel.startsWith('vocsAccount:') || channel.startsWith('housekeep:') || channel.startsWith('skillPack:') || channel === 'harness:login' || channel === 'fs:writeText' || channel === 'desktop:setFocus') {
-      const contents = deps.getWindow()?.webContents;
-      if (!contents || event.sender !== contents || event.senderFrame !== contents.mainFrame || subscriptionOwner && (!event.senderFrame || event.senderFrame.detached)) {
-        if (intelligenceOwner) throw new Error('Intelligence settings and memory management require the local desktop owner.');
-        if (channel.startsWith('vocsAccount:')) throw new Error('Vocs account sign-in requires the local desktop owner.');
-        if (channel.startsWith('housekeep:')) throw new Error('Housekeep requires the local desktop owner.');
-        if (channel.startsWith('skillPack:')) throw new Error('Playbook skill sync requires the local desktop owner.');
-        if (channel === 'harness:login') throw new Error('Harness sign-in requires the local desktop owner.');
-        if (subscriptionOwner) throw new Error('Subscription usage requires the local desktop owner.');
-        if (channel === 'fs:writeText') throw new Error('Saving workspace text requires the local desktop owner.');
-        if (channel === 'desktop:setFocus') throw new Error('Updating desktop focus requires the local desktop owner.');
-        throw new Error('External control grants require the local desktop owner.');
+      if (trustedPageOwner && (!deps.localControlDocument || !frame || frame.detached || !trustedDocument(contents))) {
+        throw new Error(ownerRefusal);
       }
-      const frame = event.senderFrame;
       if (channel.startsWith('control:local:') && (!deps.localControlDocument || !frame || frame.detached ||
         frame.url.split('#', 1)[0] !== deps.localControlDocument ||
         channel === 'control:local:enable' && contents.isLoadingMainFrame())) throw new Error('Local discovery requires the trusted desktop page.');
@@ -203,7 +221,7 @@ export function registerIpc(deps: IpcDeps): HandlerRegistry {
   const keepAwake = deps.keepAwake;
   if (keepAwake) {
     const request = z.strictObject({ id: z.string().regex(/^[A-Za-z0-9_-]+$/), enabled: z.boolean().optional() });
-    // Deliberately not registered in the transport shared with local web and paired devices.
+    // Deliberately not registered in the handler registry that agents can invoke.
     ipcMain.handle(KEEP_AWAKE_CHANNEL, (event, req: unknown) => {
       const contents = deps.getWindow()?.webContents;
       if (!contents || event.sender !== contents || event.senderFrame !== contents.mainFrame) {

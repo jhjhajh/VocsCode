@@ -25,6 +25,7 @@ import { _electron as electron, type ElectronApplication, type Page } from 'play
 import type { SessionMeta, TranscriptItem } from '../src/shared/types';
 import type { UiModeId } from '../src/shared/ui-modes';
 import { expectQuietWindow, RUNNER_WINDOW, seedSettings } from './e2e-ui';
+import { offlinePi } from './support/offline-pi';
 
 const enabled = process.env.VOCS_CODE_E2E_UI === '1';
 const isWin = process.platform === 'win32';
@@ -38,7 +39,7 @@ afterAll(async () => {
 });
 
 const PR_JSON =
-  '[{"number":7,"title":"Ship the widget","state":"OPEN","headRefName":"feature/widget","baseRefName":"main","url":"https://example.com/acme/repo/pull/7",' +
+  '[{"number":7,"title":"Ship the widget","state":"OPEN","headRefName":"feature/widget","baseRefName":"main","url":"https://github.com/acme/repo/pull/7",' +
   '"author":{"login":"octocat"},"body":"Adds the **widget** to the panel.","labels":[{"name":"enhancement","color":"00ff00"}],"comments":[{"body":"looks good"}],' +
   '"reviewDecision":"APPROVED","additions":24,"deletions":3}]';
 const ISSUE_JSON =
@@ -63,9 +64,25 @@ const LINKED_PR_VIEW_JSON = JSON.stringify({
   comments: [{ author: { login: 'reviewer' }, body: 'Verified in Electron.' }]
 });
 
+const OPEN_PR = JSON.parse(PR_JSON)[0];
+const MERGE_GH = `
+const fs = require('node:fs');
+const { query, variables } = JSON.parse(fs.readFileSync(0, 'utf8'));
+const pr = { ...${JSON.stringify(OPEN_PR)}, id: 'PR_widget', headRefOid: 'a'.repeat(40), isDraft: false, isMergeQueueEnabled: false,
+  mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', squashTitle: 'Ship the widget (#7)', squashBody: 'Adds the widget to the panel.',
+  mergeTitle: 'Merge pull request #7 from acme/feature/widget', mergeBody: 'Ship the widget' };
+if (query.startsWith('mutation')) {
+  fs.appendFileSync(__dirname + '/mutations.jsonl', JSON.stringify(variables.input) + '\\n');
+  console.log(JSON.stringify({ data: { mergePullRequest: { pullRequest: { id: pr.id, merged: true } } } }));
+} else {
+  console.log(JSON.stringify({ data: { repository: { viewerPermission: 'WRITE', mergeCommitAllowed: true, squashMergeAllowed: true, pullRequest: pr } } }));
+}`;
+
 const GH_SH = [
   '#!/bin/sh',
+  'if [ "$1 $2" = "api graphql" ]; then exec node "$(dirname "$0")/merge.cjs"; fi',
   'case "$1 $2 $3" in',
+  `  'pr view ${OPEN_PR.url}') echo '${JSON.stringify(OPEN_PR)}'; exit 0 ;;`,
   `  'pr view ${LINKED_PR_URL}'|'pr view 560') echo '${LINKED_PR_VIEW_JSON}'; exit 0 ;;`,
   'esac',
   'case "$1 $2" in',
@@ -80,6 +97,8 @@ const GH_SH = [
 
 const GH_CMD = [
   '@echo off',
+  'if /i "%~1 %~2"=="api graphql" goto api',
+  `if /i "%~1 %~2 %~3"=="pr view ${OPEN_PR.url}" goto open_pr`,
   `if /i "%~1 %~2 %~3"=="pr view ${LINKED_PR_URL}" goto linked_pr`,
   'if /i "%~1 %~2 %~3"=="pr view 560" goto linked_pr',
   `if /i "%~1"=="pr" if /i "%~2"=="list" echo ${PR_JSON}`,
@@ -87,6 +106,12 @@ const GH_CMD = [
   `if /i "%~1"=="issue" if /i "%~2"=="list" echo ${ISSUE_JSON}`,
   `if /i "%~1"=="issue" if /i "%~2"=="view" echo ${ISSUE_VIEW_JSON}`,
   'if /i "%~1"=="auth" if /i "%~2"=="status" echo Logged in to github.com account octocat (keyring)',
+  'exit /b 0',
+  ':api',
+  'node "%~dp0merge.cjs"',
+  'exit /b %errorlevel%',
+  ':open_pr',
+  `echo ${JSON.stringify(OPEN_PR)}`,
   'exit /b 0',
   ':linked_pr',
   `echo ${LINKED_PR_VIEW_JSON}`,
@@ -98,7 +123,8 @@ const GH_CMD = [
  * `seedRepo` runs after the initial commit so a test can add remotes, branches, and sessions.
  */
 async function seedAndLaunch(
-  { tag, panelWidth, assistantText = 'Hi', uiMode, seedRepo, windowBounds, openGit = true, sidebarSession }: {
+  { tag, panelWidth, assistantText = 'Hi', uiMode, seedRepo, windowBounds, openGit = true, sidebarSession, mergeSource }: {
+    mergeSource?: 'tool' | 'handoff';
     tag: string;
     panelWidth: number;
     openGit?: boolean;
@@ -119,6 +145,7 @@ async function seedAndLaunch(
   await fs.writeFile(path.join(project, 'README.md'), '# git panel project\n');
   const gh = path.join(bin, isWin ? 'gh.cmd' : 'gh');
   await fs.writeFile(gh, isWin ? GH_CMD : GH_SH);
+  await fs.writeFile(path.join(bin, 'merge.cjs'), MERGE_GH);
   if (!isWin) await fs.chmod(gh, 0o755);
 
   const git = (...args: string[]) => execFileSync('git', args, { cwd: project, stdio: 'ignore' });
@@ -128,7 +155,8 @@ async function seedAndLaunch(
   const additionalSessions = seedRepo?.(project, git) ?? [];
 
   // A dismissed setup banner keeps the panel to its tables.
-  await fs.writeFile(path.join(userData, 'settings.json'), seedSettings(project, { gitSetupSkipped: [project], panelWidth, uiMode, ...(windowBounds ? { windowBounds } : {}) }));
+  const binaries = await offlinePi(userData, [{ id: 'git', provider: 'fixture', displayName: 'Git fixture' }]);
+  await fs.writeFile(path.join(userData, 'settings.json'), seedSettings(project, { binaries, gitSetupSkipped: [project], panelWidth, uiMode, ...(windowBounds ? { windowBounds } : {}) }));
 
   const sid = 's_git_e2e';
   const session = {
@@ -136,7 +164,7 @@ async function seedAndLaunch(
     title: 'Git panel',
     createdAt: Date.now(),
     updatedAt: Date.now(),
-    config: { harness: 'native', projectRoot: project, permissionMode: 'ask' },
+    config: { harness: 'pi', projectRoot: project, permissionMode: 'ask' },
     cwd: project,
     status: 'idle',
     harnessRef: {},
@@ -148,6 +176,9 @@ async function seedAndLaunch(
     { id: 'u1', kind: 'user', ts: Date.now(), text: 'Hello' },
     { id: 'a1', kind: 'assistant', ts: Date.now(), text: assistantText }
   ];
+  if (mergeSource) items.push({ id: 'merge_test', kind: 'info', level: 'info', text: 'Merge requested', ts: Date.now(),
+    mergeRequest: { sessionId: sid, source: mergeSource, url: OPEN_PR.url, base: 'main', head: 'a'.repeat(40),
+      summary: 'Adds the widget to the panel. All tests passed.', reason: 'This changes access to the widget.' } });
   const sessions = [session, ...additionalSessions.map((meta, i) => ({
     ...session, ...meta, id: `${sid}-${i}`, updatedAt: session.updatedAt - i - 1
   }))];
@@ -165,6 +196,7 @@ async function seedAndLaunch(
   const pathKey = isWin ? Object.keys(env).find((key) => key.toLowerCase() === 'path') ?? 'PATH' : 'PATH';
   env[pathKey] = `${bin}${path.delimiter}${env[pathKey] ?? ''}`;
   env.VOCS_CODE_USER_DATA = userData;
+  env.PI_CODING_AGENT_DIR = path.join(userData, 'pi');
 
   const packaged = process.env.HARNESS_E2E_EXE;
   const app = await electron.launch({ executablePath: packaged || (require('electron') as string), args: packaged ? [`--user-data-dir=${userData}`] : [path.join(root, 'out', 'main', 'index.js')], env, timeout: 60_000 });
@@ -233,13 +265,71 @@ describe.runIf(enabled)('sidebar PR status', () => {
   });
 });
 
+describe.runIf(enabled)('git panel PR merge', () => {
+  it.each(['tool', 'handoff'] as const)('reopens a %s request and saves a single desktop decision', async (mergeSource) => {
+    let mutations = '';
+    const { app, win } = await seedAndLaunch({ tag: `inline-${mergeSource}`, panelWidth: 420, openGit: false, mergeSource,
+      seedRepo: project => { mutations = path.join(path.dirname(project), 'bin', 'mutations.jsonl'); } });
+    const card = win.getByRole('region', { name: 'Pull request handoff' });
+    const confirm = card.getByRole('button', { name: 'Confirm squash and merge' });
+    await confirm.waitFor({ timeout: 12_000 });
+    expect(await card.innerText()).toContain('acme/repo#7');
+    await card.getByText('Squash commit details').click();
+    expect(await card.innerText()).toContain('Ship the widget (#7)');
+    await fs.mkdir(shots, { recursive: true });
+    await card.screenshot({ path: path.join(shots, `inline-merge-${mergeSource}.png`) });
+    await expect(fs.access(mutations)).rejects.toMatchObject({ code: 'ENOENT' });
+    if (mergeSource === 'tool') await confirm.dblclick();
+    else await card.getByRole('button', { name: 'Dismiss' }).click();
+    const result = card.getByText(mergeSource === 'tool' ? 'Squashed and merged' : 'Merge request dismissed');
+    await result.waitFor({ timeout: 10_000 });
+    await win.reload();
+    await result.waitFor({ timeout: 12_000 });
+    expect(await confirm.count()).toBe(0);
+    if (mergeSource === 'tool') expect(JSON.parse(await fs.readFile(mutations, 'utf8'))).toEqual({
+      pullRequestId: 'PR_widget', mergeMethod: 'SQUASH', expectedHeadOid: 'a'.repeat(40), commitBody: 'Adds the widget to the panel.', commitHeadline: 'Ship the widget (#7)'
+    });
+    else await expect(fs.access(mutations)).rejects.toMatchObject({ code: 'ENOENT' });
+    await app.close();
+  }, 60_000);
+
+  it.each(['SQUASH', 'MERGE'])('confirms %s with the reviewed message and exact head', async (method) => {
+    const squash = method === 'SQUASH';
+    let mutations = '';
+    const { app, win } = await seedAndLaunch({
+      tag: `merge-${method}`, panelWidth: 420, assistantText: `Ready: [#7](${OPEN_PR.url})`,
+      seedRepo: (project) => { mutations = path.join(path.dirname(project), 'bin', 'mutations.jsonl'); }
+    });
+    if (squash) await win.getByRole('link', { name: '#7', exact: true }).click();
+    else {
+      await win.getByTitle('Pull requests on GitHub (via gh)').click();
+      await win.getByRole('button', { name: 'Read pull request #7: Ship the widget' }).click();
+    }
+    await win.getByRole('dialog').getByRole('button', { name: 'Merge PR' }).click();
+    if (!squash) await win.getByLabel('Merge method').selectOption('MERGE');
+    expect(await win.getByLabel('Commit title').inputValue()).toBe(squash ? 'Ship the widget (#7)' : 'Merge pull request #7 from acme/feature/widget');
+    expect(await win.getByLabel('Commit message').inputValue()).toBe(squash ? 'Adds the widget to the panel.' : 'Ship the widget');
+    await fs.mkdir(shots, { recursive: true });
+    await win.getByRole('dialog').screenshot({ path: path.join(shots, `git-panel-${method}.png`) });
+    await win.getByLabel('Commit message').fill('Reviewed\nmessage');
+    await expect(fs.access(mutations)).rejects.toMatchObject({ code: 'ENOENT' });
+    await win.getByRole('button', { name: squash ? 'Confirm squash and merge' : 'Confirm merge' }).click();
+    await win.getByRole('dialog').waitFor({ state: 'hidden', timeout: 10_000 });
+    expect(JSON.parse(await fs.readFile(mutations, 'utf8'))).toEqual({
+      pullRequestId: 'PR_widget', mergeMethod: method, expectedHeadOid: 'a'.repeat(40), commitBody: 'Reviewed\nmessage',
+      commitHeadline: squash ? 'Ship the widget (#7)' : 'Merge pull request #7 from acme/feature/widget'
+    });
+    await app.close();
+  }, 120_000);
+});
+
 describe.runIf(enabled)('git panel PR details', () => {
   it.each(['standard', 'zen'] as const)('opens the linked pull request from a transcript with the Git panel closed in %s mode', async (uiMode) => {
     const { app, win } = await seedAndLaunch({
       tag: `pr-link-${uiMode}`,
       panelWidth: 420,
       uiMode,
-      assistantText: `Merged [#560](${LINKED_PR_URL}) into develop. See [issue #12](${LINKED_ISSUE_URL}).`,
+      assistantText: `Merged [#560](${LINKED_PR_URL}) into develop (also tracked as PR #560). See [issue #12](${LINKED_ISSUE_URL}).`,
       seedRepo: (_project, git) => git('remote', 'add', 'origin', 'https://github.com/acme/repo.git')
     });
     await app.evaluate(({ shell }) => {
@@ -262,6 +352,12 @@ describe.runIf(enabled)('git panel PR details', () => {
     }
     await win.getByRole('link', { name: 'issue #12', exact: true }).click();
     await expect.poll(opened, { timeout: 10_000 }).toEqual([LINKED_ISSUE_URL]);
+
+    // Bare PR shorthand resolves through git:repoSlug from the checkout's origin remote.
+    const shorthand = win.getByRole('link', { name: 'PR #560', exact: true });
+    await shorthand.waitFor({ timeout: 10_000 });
+    expect(await shorthand.getAttribute('href')).toBe(LINKED_PR_URL);
+    expect(await shorthand.getAttribute('data-link-kind')).toBe('pr');
 
     await win.getByRole('link', { name: '#560', exact: true }).click();
     const dialog = win.getByRole('dialog', { name: '#560 Ship the usage toggle', exact: true });

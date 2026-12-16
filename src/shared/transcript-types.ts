@@ -51,6 +51,8 @@ export interface UserInput {
   images?: ImageAttachment[];
   files?: FileAttachment[];
   mode?: SendMode;
+  /** Internal: the literal slash-command block following an app-generated preamble. */
+  commandSuffix?: string;
   /** Internal link to the persisted user item; adapters use it to checkpoint rewindable context. */
   transcriptItemId?: string;
 }
@@ -133,6 +135,8 @@ export type TranscriptItem =
       ts: number;
       level: 'info' | 'warn' | 'error';
       text: string;
+      /** Host-created suggestion, never an approval or an agent permission. */
+      mergeRequest?: MergeCard;
       /** Set while a renderer-local operation (e.g. /pr) is still running; shows a spinner. */
       pending?: boolean;
     }
@@ -159,6 +163,20 @@ export type TranscriptItem =
       ts: number;
       entries: { content: string; status: 'pending' | 'in_progress' | 'completed'; priority?: string }[];
     };
+
+export interface MergeSuggestion {
+  url: string;
+  head: string;
+  base: string;
+  summary: string;
+  reason: string;
+}
+
+export interface MergeCard extends MergeSuggestion {
+  sessionId: string;
+  source: 'tool' | 'handoff';
+  outcome?: 'dismissed' | 'merged';
+}
 
 export type ApprovalKind = 'command' | 'file_change' | 'tool' | 'permission' | 'question' | 'elicitation';
 

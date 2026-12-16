@@ -1,5 +1,5 @@
 /** Which session the desktop window is on (src/main/desktop-focus.ts): validated, deduped, pushed
- *  to paired browsers, and readable over `desktop:focus` in view-only mode. */
+ *  to the window, and readable over `desktop:focus`. */
 import os from 'node:os';
 import path from 'node:path';
 import fsSync from 'node:fs';
@@ -9,7 +9,6 @@ import { DesktopFocusTracker, forgetVisibleOnRendererReset } from '../src/main/d
 import { createHandlerRegistry, type HandlerDeps } from '../src/main/handlers';
 import { SettingsStore } from '../src/main/settings';
 import type { DesktopFocus } from '../src/shared/types';
-import { REMOTE_CHANNELS } from '../src/shared/remote-channels';
 
 const dirs: string[] = [];
 function tmpDir(prefix: string): string {
@@ -106,9 +105,9 @@ describe('desktop focus handlers', () => {
       desktopFocus: focus
     } as unknown as HandlerDeps);
 
-    await registry.invoke('desktop:setFocus', { sessionId: 's1' });
+    await registry.invoke('desktop:setFocus', { sessionId: 's1' }, 'desktop');
     expect(await registry.invoke('desktop:focus', undefined)).toMatchObject({ sessionId: 's1', windowFocused: false });
-    await registry.invoke('desktop:setFocus', { sessionId: 'nope' });
+    await registry.invoke('desktop:setFocus', { sessionId: 'nope' }, 'desktop');
     expect(await registry.invoke('desktop:focus', undefined)).toMatchObject({ sessionId: null });
   });
 
@@ -121,13 +120,26 @@ describe('desktop focus handlers', () => {
     } as unknown as HandlerDeps);
 
     focus.setWindowFocused(true);
-    await registry.invoke('desktop:setVisible', { sessionIds: ['s1'] });
+    await registry.invoke('desktop:setVisible', { sessionIds: ['s1'] }, 'desktop');
     expect(focus.isViewing('s1')).toBe(true);
-    await expect(registry.invoke('desktop:setVisible', { sessionIds: 's1' } as never)).rejects.toThrow();
+    await expect(registry.invoke('desktop:setVisible', { sessionIds: 's1' } as never, 'desktop')).rejects.toThrow();
     expect(focus.isViewing('s1')).toBe(true);
   });
 
-  it('keeps the visible-pane report off the remote surface', () => {
-    expect(REMOTE_CHANNELS.has('desktop:setVisible' as never)).toBe(false);
+  it('refuses focus and visibility reports from anyone but the desktop owner', async () => {
+    const { focus } = tracker(new Set(['s1']));
+    const registry = createHandlerRegistry({
+      settings: new SettingsStore(tmpDir('settings')),
+      desktopFocus: focus,
+      log: () => undefined
+    } as unknown as HandlerDeps);
+    focus.setWindowFocused(true);
+    for (const actor of [undefined, 'user', 'agent'] as const) {
+      await expect(registry.invoke('desktop:setFocus', { sessionId: 's1' }, actor)).rejects.toThrow('local desktop owner');
+      await expect(registry.invoke('desktop:setVisible', { sessionIds: ['s1'] }, actor)).rejects.toThrow('local desktop owner');
+    }
+    expect(await registry.invoke('desktop:focus', undefined)).toMatchObject({ sessionId: null });
+    expect(focus.isViewing('s1')).toBe(false);
   });
+
 });

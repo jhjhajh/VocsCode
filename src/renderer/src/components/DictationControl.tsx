@@ -9,11 +9,12 @@ import { DEFAULT_DICTATION, localModel } from '../../../shared/dictation';
 import { invoke } from '../api';
 import { MAX_DICTATION_SECONDS, bytesToBase64, startRecording, type Recording } from '../dictation';
 import { useStore } from '../store';
+import { startLiveClient, type LiveClient } from '../live-client';
 import { Dropdown, Icon, MenuItem, Spinner } from './ui';
 import { openSettings } from './SettingsView';
 
 export interface DictationHandle {
-  toggle(): void;
+  toggle(command?: boolean): void;
   cancel(): void;
   /** Stop an active recording, transcribe it, and return the text without calling `onText`. */
   finishAndTranscribe(): Promise<string | null | undefined>;
@@ -29,6 +30,7 @@ export interface DictationButtonProps {
   onText: (text: string) => void;
   disabled?: boolean;
   compact?: boolean;
+  onCommand?: (text: string) => void;
   showCancel?: boolean;
   testId?: string;
   onPhaseChange?: (phase: DictationPhase) => void;
@@ -40,7 +42,7 @@ export interface DictationButtonProps {
  * Shared by the composer (`DictationControl`) and structured harness question inputs (`ApprovalCard`).
  */
 export const DictationButton = forwardRef<DictationHandle, DictationButtonProps>(function DictationButton(
-  { onText, disabled = false, compact = false, showCancel = true, testId = 'dictation-mic', onPhaseChange, children },
+  { onText, onCommand, disabled = false, compact = false, showCancel = true, testId = 'dictation-mic', onPhaseChange, children },
   handle
 ) {
   const dictation = useStore((s) => s.settings?.dictation) ?? DEFAULT_DICTATION;
@@ -50,6 +52,15 @@ export const DictationButton = forwardRef<DictationHandle, DictationButtonProps>
   const [elapsed, setElapsed] = useState(0);
   const [level, setLevel] = useState(0);
   const recording = useRef<Recording | null>(null);
+  const live = useRef<LiveClient | null>(null);
+  const [preview, setPreview] = useState('');
+  const previewBox = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    const box = previewBox.current;
+    if (box) box.scrollTop = box.scrollHeight;
+  }, [preview]);
+  const [command, setCommand] = useState(false);
+  const commandTarget = useRef<typeof onCommand>(undefined);
   const startup = useRef<AbortController | null>(null);
   const disabledRef = useRef(disabled);
   disabledRef.current = disabled;
@@ -65,8 +76,31 @@ export const DictationButton = forwardRef<DictationHandle, DictationButtonProps>
   };
 
   const finish = async (deliver: boolean): Promise<string | null | undefined> => {
+    if (phaseRef.current !== 'recording') return undefined;
+    const client = live.current;
+    if (client) {
+      setBoth('transcribing');
+      try {
+        const text = await client.finish();
+        if (live.current !== client || disabledRef.current) return null;
+        if (!text) { toast('No speech was recognized.', 'info'); return null; }
+        if (commandTarget.current) { commandTarget.current(text); return null; }
+        if (deliver) onTextRef.current(text);
+        return text;
+      } catch (error) {
+        if (live.current === client) toast(error instanceof Error ? error.message : String(error), 'error');
+        return null;
+      } finally {
+        if (live.current === client) {
+          live.current = null;
+          startup.current = null;
+          setPreview('');
+          setBoth('idle');
+        }
+      }
+    }
     const rec = recording.current;
-    if (!rec || phaseRef.current !== 'recording') return undefined;
+    if (!rec) return undefined;
     recording.current = null;
     setBoth('transcribing');
     try {
@@ -91,12 +125,27 @@ export const DictationButton = forwardRef<DictationHandle, DictationButtonProps>
     }
   };
 
-  const begin = async () => {
+  const begin = async (asCommand: boolean) => {
     if (disabledRef.current) return;
     const controller = new AbortController();
     startup.current = controller;
     setBoth('starting');
     try {
+      if (dictation.live) {
+        commandTarget.current = asCommand ? onCommand : undefined;
+        setCommand(!!commandTarget.current);
+        const client = await startLiveClient(dictation.live, controller.signal, setPreview, error => {
+          if (controller.signal.aborted) return;
+          cancel();
+          toast(error instanceof Error ? error.message : String(error), 'error');
+        });
+        if (controller.signal.aborted || disabledRef.current) { client.cancel(); return; }
+        live.current = client;
+        setElapsed(0);
+        setLevel(0);
+        setBoth('recording');
+        return;
+      }
       const rec = await startRecording(controller.signal);
       if (controller.signal.aborted || disabledRef.current) {
         rec.cancel();
@@ -112,20 +161,22 @@ export const DictationButton = forwardRef<DictationHandle, DictationButtonProps>
       setBoth('idle');
       toast(e instanceof Error ? e.message : String(e), 'error');
     } finally {
-      if (startup.current === controller) startup.current = null;
+      if (startup.current === controller && !live.current) startup.current = null;
     }
   };
 
   const cancel = () => {
     startup.current?.abort();
+    live.current = null;
+    setPreview('');
     recording.current?.cancel();
     recording.current = null;
     if (phaseRef.current !== 'idle') setBoth('idle');
   };
 
-  const toggle = () => {
+  const toggle = (asCommand = false) => {
     if (disabledRef.current) return;
-    if (phaseRef.current === 'idle') void begin();
+    if (phaseRef.current === 'idle') void begin(asCommand);
     else if (phaseRef.current === 'recording') void finish(true);
   };
   useImperativeHandle(handle, () => ({
@@ -139,6 +190,21 @@ export const DictationButton = forwardRef<DictationHandle, DictationButtonProps>
     if (disabled && (startup.current || recording.current)) cancel();
   }, [disabled]);
 
+  useEffect(() => {
+    if (!dictation.live || phase === 'idle') return;
+    const discard = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancel();
+    };
+    window.addEventListener('keydown', discard, true);
+    const off = useStore.subscribe((next, previous) => {
+      if (next.activeId !== previous.activeId || next.view !== previous.view || next.settings?.dictation?.live !== previous.settings?.dictation?.live) cancel();
+    });
+    return () => { off(); window.removeEventListener('keydown', discard, true); };
+  }, [dictation.live, phase]);
+
   // The timer, the level meter and the length cap only run while the microphone is open.
   useEffect(() => {
     if (phase !== 'recording') return;
@@ -150,7 +216,7 @@ export const DictationButton = forwardRef<DictationHandle, DictationButtonProps>
     }, 250);
     let raf = 0;
     const meter = () => {
-      setLevel(recording.current?.level() ?? 0);
+      setLevel(live.current?.level() ?? recording.current?.level() ?? 0);
       raf = requestAnimationFrame(meter);
     };
     raf = requestAnimationFrame(meter);
@@ -164,15 +230,16 @@ export const DictationButton = forwardRef<DictationHandle, DictationButtonProps>
   useEffect(() => {
     return () => {
       startup.current?.abort();
+      live.current = null;
       recording.current?.cancel();
       recording.current = null;
     };
   }, []);
 
-  const local = dictation.engine === 'local';
-  const cloudLabel = providerName ?? dictation.cloud.provider;
-  const localLabel = localModel(dictation.local.model)?.label ?? dictation.local.model;
-  const modeLabel = local ? 'Local' : 'Cloud';
+  const local = dictation.live ? dictation.live === 'apple' : dictation.engine === 'local';
+  const cloudLabel = dictation.live ? 'OpenAI' : providerName ?? dictation.cloud.provider;
+  const localLabel = dictation.live ? 'Apple Speech' : localModel(dictation.local.model)?.label ?? dictation.local.model;
+  const modeLabel = dictation.live ? (local ? 'Apple Live' : 'OpenAI Live') : local ? 'Local' : 'Cloud';
   const starting = phase === 'starting';
   const startupLabel = 'Starting mic…';
   const micTitle =
@@ -190,13 +257,13 @@ export const DictationButton = forwardRef<DictationHandle, DictationButtonProps>
   const busy = phase === 'starting' || phase === 'transcribing';
 
   return (
-    <div className={`dictation ${phase}${compact ? ' dictation-compact' : ''}`} data-engine={dictation.engine} style={{ '--dictation-level': level } as React.CSSProperties}>
+    <div className={`dictation ${phase}${compact ? ' dictation-compact' : ''}`} data-engine={local ? 'local' : 'cloud'} style={{ '--dictation-level': level } as React.CSSProperties}>
       <button
         type="button"
         className={`icon-btn dictation-mic${phase === 'recording' ? ' is-recording' : ''}`}
         data-testid={testId}
-        data-engine={dictation.engine}
-        onClick={toggle}
+        data-engine={local ? 'local' : 'cloud'}
+        onClick={() => toggle()}
         disabled={disabled || busy}
         aria-pressed={phase === 'recording'}
         title={micTitle}
@@ -215,6 +282,13 @@ export const DictationButton = forwardRef<DictationHandle, DictationButtonProps>
           <span className="dictation-mode-label" data-testid="dictation-mode-label">{modeLabel}</span>
         )}
       </button>
+      {dictation.live && phase !== 'idle' && (
+        <div className="live-voice-preview" data-testid="live-voice-preview" role="status">
+          <strong>{command ? 'Voice command' : modeLabel}</strong>
+          <span ref={previewBox}>{preview || (starting ? 'Connecting…' : 'Listening…')}</span>
+          <small>Esc to discard</small>
+        </div>
+      )}
       {showCancel && phase === 'recording' && (
         <button
           type="button"
@@ -237,13 +311,14 @@ export const DictationControl = forwardRef<
   DictationHandle,
   {
     onText: (text: string) => void;
+    onCommand?: (text: string) => void;
     onPhaseChange?: (phase: DictationPhase) => void;
     menuItems?: (close: () => void) => React.ReactNode;
     optionsLabel?: string;
     onOpenVoiceSettings?: () => void;
     disabled?: boolean;
   }
->(function DictationControl({ onText, onPhaseChange, menuItems, optionsLabel = 'Composer options', onOpenVoiceSettings, disabled = false }, handle) {
+>(function DictationControl({ onText, onCommand, onPhaseChange, menuItems, optionsLabel = 'Composer options', onOpenVoiceSettings, disabled = false }, handle) {
   const dictation = useStore((s) => s.settings?.dictation) ?? DEFAULT_DICTATION;
   const providerName = useStore((s) => s.settings?.providers?.find((p) => p.id === (s.settings?.dictation ?? DEFAULT_DICTATION).cloud.provider)?.name);
   const toast = useStore((s) => s.toast);
@@ -287,7 +362,7 @@ export const DictationControl = forwardRef<
     : `Dictating with ${cloudLabel} (cloud). Click to run the model on this computer instead.`;
 
   return (
-    <DictationButton ref={buttonRef} onText={onText} disabled={disabled} showCancel={false} onPhaseChange={handlePhaseChange}>
+    <DictationButton ref={buttonRef} onText={onText} onCommand={onCommand} disabled={disabled} showCancel={false} onPhaseChange={handlePhaseChange}>
       <div className="dictation-options">
         <Dropdown
           align="right"
@@ -306,15 +381,24 @@ export const DictationControl = forwardRef<
                 className="menu-item"
                 data-testid="dictation-engine"
                 data-engine={dictation.engine}
-                onClick={() => { close(); void flipEngine(); }}
+                onClick={() => {
+                  close();
+                  if (dictation.live) { onOpenVoiceSettings?.(); openSettings('voice'); }
+                  else void flipEngine();
+                }}
                 disabled={phase !== 'idle'}
-                title={engineTitle}
+                title={dictation.live ? 'Change live transcription in Voice settings' : engineTitle}
               >
                 <span className="menu-item-label">
-                  <Icon name={local ? 'cpu' : 'cloud'} size={14} />
-                  Voice: {local ? 'Local' : 'Cloud'}
+                  <Icon name={(dictation.live ? dictation.live === 'apple' : local) ? 'cpu' : 'cloud'} size={14} />
+                  Voice: {dictation.live ? (dictation.live === 'apple' ? 'Apple Live' : 'OpenAI Live') : local ? 'Local' : 'Cloud'}
                 </span>
               </button>
+              {dictation.live && onCommand && phase === 'idle' && (
+                <MenuItem onClick={() => { close(); buttonRef.current?.toggle(true); }}>
+                  <Icon name="mic" size={14} /> Record voice command
+                </MenuItem>
+              )}
               {phase === 'recording' && (
                 <MenuItem onClick={() => { close(); buttonRef.current?.cancel(); }}>
                   <Icon name="x" size={14} />

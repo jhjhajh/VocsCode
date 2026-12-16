@@ -2,6 +2,7 @@
 import { BrowserWindow, app, dialog, ipcMain, shell } from 'electron';
 import { z } from 'zod';
 import { isBotsChannel } from '../shared/bots';
+import { isVoiceOwnerRequest } from '../shared/dictation';
 import { isIntelligenceOwnerRequest } from '../shared/intelligence';
 import { KEEP_AWAKE_CHANNEL } from '../shared/keep-awake';
 import type { KeepAwake } from './keep-awake';
@@ -168,16 +169,28 @@ export function registerIpc(deps: IpcDeps): HandlerRegistry {
     },
     desktop: desktopBridge(deps)
   });
+  const watched = new WeakSet<Electron.WebContents>();
   for (const channel of registry.channels()) ipcMain.handle(channel, (event, req: unknown) => {
     const intelligenceOwner = isIntelligenceOwnerRequest(channel, req);
     const subscriptionOwner = channel.startsWith('subscriptions:');
     const botsOwner = isBotsChannel(channel);
-    if (botsOwner || channel.startsWith('sharedSkills:')) {
+    const live = isVoiceOwnerRequest(channel, req);
+    if (live || botsOwner || channel.startsWith('sharedSkills:')) {
       const contents = deps.getWindow()?.webContents;
       const frame = event.senderFrame;
       if (!contents || event.sender !== contents || !frame || frame !== contents.mainFrame || frame.detached ||
           !deps.localControlDocument || frame.url.split('#', 1)[0] !== deps.localControlDocument) {
-        throw new Error(`${botsOwner ? 'Vocs Bots' : 'Shared skills'} requires the local desktop owner in the trusted desktop page.`);
+        const feature = live ? 'Live dictation' : botsOwner ? 'Vocs Bots' : 'Shared skills';
+        throw new Error(`${feature} requires the local desktop owner in the trusted desktop page.`);
+      }
+      if (channel === 'dictation:liveStart' && !watched.has(contents)) {
+        watched.add(contents);
+        const reset = () => registry.cancelLiveRecording?.();
+        contents.on('did-start-navigation', (details) => {
+          if (details.isMainFrame && !details.isSameDocument) reset();
+        });
+        contents.on('render-process-gone', reset);
+        contents.once('destroyed', reset);
       }
     }
     if (intelligenceOwner || subscriptionOwner || channel.startsWith('control:') || channel.startsWith('vocsAccount:') || channel.startsWith('housekeep:') || channel.startsWith('skillPack:') || channel === 'harness:login' || channel === 'fs:writeText' || channel === 'desktop:setFocus') {

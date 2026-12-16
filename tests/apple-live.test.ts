@@ -4,8 +4,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ spawn: vi.fn() }));
 vi.mock('node:child_process', () => ({ spawn: mocks.spawn }));
 vi.mock('node:fs', () => ({ existsSync: () => true }));
-vi.mock('electron', () => ({ app: { isPackaged: false, getAppPath: () => `${process.cwd()}/out/main` } }));
-import { startApple } from '../src/main/dictation/apple';
+import { startApple as openApple } from '../src/main/dictation/apple';
+import type { LiveSink } from '../src/main/dictation/live-engine';
+const startApple = (sink: LiveSink, language: string, signal: AbortSignal) => openApple(sink, language, signal, '/fixture/helper', 'darwin');
 
 class FakeStream extends EventEmitter {
   writableLength = 0;

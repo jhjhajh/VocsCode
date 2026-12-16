@@ -64,14 +64,14 @@ export function VoiceSection({ settings }: { settings: AppSettings }) {
   useEffect(() => {
     let live = true;
     setCloudModels(kind?.models ?? []);
-    if (!provider || !kind) return;
+    if (d.live || !provider || !kind) return;
     void invoke('dictation:cloudModels', { provider: provider.id })
       .then((r) => live && setCloudModels(r.models ?? []))
       .catch(() => undefined);
     return () => {
       live = false;
     };
-  }, [provider?.id]);
+  }, [provider?.id, d.live]);
 
   const model = localModel(d.local.model);
   const modelReady = !!status?.models.includes(d.local.model);
@@ -129,6 +129,29 @@ export function VoiceSection({ settings }: { settings: AppSettings }) {
         Use the mic or <kbd>Ctrl+Shift+Space</kbd> to dictate at the caret. Click again to stop; nothing is sent to the agent until you send it.
       </p>
       <SettingsGroup id="voice-engine" title="Dictation" icon="mic">
+        <Field label="When to transcribe" hint={d.live === 'openai'
+          ? 'Streams microphone audio to OpenAI. API charges apply; this does not use your ChatGPT subscription.'
+          : d.live === 'apple' ? 'Uses installed Apple speech models on this Mac. Audio stays on this device. No API key needed.'
+            : 'Transcribe the recording after you stop, using the engine below.'}>
+          <select value={d.live ?? ''} onChange={event => {
+            const mode = event.target.value;
+            update({ live: mode === 'apple' || mode === 'openai' ? mode : undefined });
+          }}>
+            <option value="">After recording</option>
+            {(window.harness.platform === 'darwin' || d.live === 'apple') && <option value="apple">Live · Apple Speech (macOS 26+)</option>}
+            <option value="openai">Live · OpenAI (gpt-live-transcribe)</option>
+          </select>
+        </Field>
+        {d.live === 'openai' && (
+          <div className="info-line">
+            <Icon name="key" size={14} />
+            <span>
+              Uses the saved OpenAI key first, then <code>OPENAI_API_KEY</code>. The key is shared with other OpenAI features, including Codex.{' '}
+              <button type="button" className="link-btn" onClick={() => openSettings('providers')}>Manage OpenAI API key</button>
+            </span>
+          </div>
+        )}
+        {d.live ? <p className="muted">Speak to preview words as you go. Press Esc to discard. For a command, choose Composer options → Record voice command and confirm the result.</p> : <>
         {/* Not a <Field>: a <label> would make its text a click target for the first card. */}
         <div className="field">
           <span className="field-label">Transcription mode</span>
@@ -180,18 +203,19 @@ export function VoiceSection({ settings }: { settings: AppSettings }) {
           </div>
           <span className="field-hint">Only settings for the active mode are shown below. You can also switch from Composer options next to the mic — switching to Cloud stops the local server right away so its GPU memory is freed.</span>
         </div>
+        </>}
         <Field label="Language" hint="A hint for the engine. English-only local models always transcribe English.">
           <select value={d.language} onChange={(e) => update({ language: e.target.value })}>
             {LANGUAGES.map(([code, name]) => (
               <option key={code} value={code}>
-                {name}
+                {!code && d.live === 'apple' ? 'Mac system language' : name}
               </option>
             ))}
           </select>
         </Field>
       </SettingsGroup>
 
-      {isCloud ? (
+      {d.live ? null : isCloud ? (
         <SettingsGroup
           id="voice-cloud"
           className="voice-mode-group voice-mode-cloud"

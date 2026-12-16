@@ -26,11 +26,11 @@ Extend DictationControl, VoiceSettings, the desktop dictation service, provider 
 
 ## Slices
 
-- [ ] S1 — shared lifecycle and desktop IPC. Owns `src/shared/`, `src/preload/`, `src/main/handlers/` and session coordinator under `src/main/dictation/`. L0/L1 and affected policy checks.
-- [ ] S2 after S1 — Apple engine, native helper, packaging and adapter tests. Owns `src/main/dictation/apple*.ts`, native Swift sources and build config. L0/L1 + macOS fixture.
-- [ ] S3 after S1 — OpenAI engine and transport tests. Owns `src/main/dictation/realtime*.ts`. L0/L1 + simulated socket.
-- [ ] S4 after S1 — capture, settings, preview and cancellation. Owns `src/renderer/` and dictation component/Electron tests. L0/L1/L2.
-- [ ] S5 after S2, S3, S4 — engine registration, confirmed commands and integrated acceptance. Lead owns final wiring, docs and end-to-end tests. L0/L1/L2 and applicable L3.
+- [x] S1 — shared lifecycle and desktop IPC. Owns `src/shared/`, `src/preload/`, `src/main/handlers/` and session coordinator under `src/main/dictation/`. L0/L1 and affected policy checks.
+- [x] S2 after S1 — Apple engine, native helper, packaging and adapter tests. Owns `src/main/dictation/apple*.ts`, native Swift sources and build config. L0/L1 + macOS fixture.
+- [x] S3 after S1 — OpenAI engine and transport tests. Owns `src/main/dictation/realtime*.ts`. L0/L1 + simulated socket.
+- [x] S4 after S1 — capture, settings, preview and cancellation. Owns `src/renderer/` and dictation component/Electron tests. L0/L1/L2.
+- [x] S5 after S2, S3, S4 — engine registration, confirmed commands and integrated acceptance. Lead owns final wiring, docs and end-to-end tests. L0/L1/L2 and applicable L3.
 
 ## Out of scope
 

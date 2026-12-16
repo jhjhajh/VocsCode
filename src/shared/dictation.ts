@@ -13,6 +13,11 @@ export type DictationCompute = 'auto' | 'gpu' | 'cpu';
 
 export type LiveMode = 'apple' | 'openai';
 
+/** The recording transport and destination are desktop choices, never agent supplied. */
+export function isVoiceOwnerRequest(channel: string, req: unknown): boolean {
+  return channel.startsWith('dictation:live') || (channel === 'settings:update' && !!req && typeof req === 'object' && Object.hasOwn(req, 'dictation'));
+}
+
 export interface DictationSettings {
   /** Opt in separately: an absent live mode retains the current clip engine. */
   live?: LiveMode;

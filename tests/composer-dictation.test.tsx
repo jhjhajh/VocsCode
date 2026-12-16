@@ -36,6 +36,7 @@ import { DictationControl } from '../src/renderer/src/components/DictationContro
 import { VoiceSection } from '../src/renderer/src/components/VoiceSettings';
 import { MenuItem } from '../src/renderer/src/components/ui';
 import { useStore } from '../src/renderer/src/store';
+import { clearRequestedSettingsSection, peekRequestedSettingsSection } from '../src/renderer/src/settings-nav';
 import { DEFAULT_DICTATION } from '../src/shared/dictation';
 import type { AppSettings, SessionMeta } from '../src/shared/types';
 
@@ -75,6 +76,16 @@ beforeEach(() => {
 });
 
 describe('composer dictation', () => {
+  it('explains live API billing and links to provider keys without changing the clip provider', () => {
+    const config = { ...settings('local'), dictation: { ...DEFAULT_DICTATION, live: 'openai' as const } };
+    const view = render(<VoiceSection settings={config} />);
+    expect(view.getByText(/API charges apply/)).toBeTruthy();
+    expect(view.getByText(/OPENAI_API_KEY/)).toBeTruthy();
+    fireEvent.click(view.getByRole('button', { name: 'Manage OpenAI API key' }));
+    expect(peekRequestedSettingsSection()).toBe('providers');
+    clearRequestedSettingsSection();
+    expect(invokeMock).not.toHaveBeenCalledWith('settings:update', expect.anything());
+  });
   it('records, transcribes in main and puts the text at the caret without sending it', async () => {
     const { ta, mic, getByTestId } = mount();
     fireEvent.change(ta, { target: { value: 'fix the' } });

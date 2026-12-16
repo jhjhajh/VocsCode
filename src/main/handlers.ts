@@ -9,7 +9,9 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { IpcChannel, IpcRequest, IpcResponse } from '../shared/ipc';
 import { isBotsChannel } from '../shared/bots';
+import { isVoiceOwnerRequest } from '../shared/dictation';
 import { SharedSkillsStore } from './shared-skills';
+import { registerLiveDictation } from './handlers/live-dictation';
 import { registerBotHandlers } from './handlers/bots';
 import { isIntelligenceOwnerRequest } from '../shared/intelligence';
 import type { HarnessAvailability, HarnessId, SessionMeta } from '../shared/types';
@@ -131,6 +133,7 @@ export function createHandlerRegistry(deps: HandlerDeps): HandlerRegistry {
   }
 
   async function invokeChannel(channel: string, req: unknown, actor: 'user' | 'agent' | 'desktop' = 'user'): Promise<unknown> {
+    if (isVoiceOwnerRequest(channel, req) && actor !== 'desktop') throw new Error('Live dictation requires the local desktop owner.');
     if (channel.startsWith('vocsAccount:') && actor !== 'desktop') throw new Error('Vocs account sign-in requires the local desktop owner.');
     if (channel.startsWith('control:') && actor !== 'desktop') throw new Error('External control grants require the local desktop owner.');
     if (channel.startsWith('housekeep:') && actor !== 'desktop') throw new Error('Housekeep requires the local desktop owner.');
@@ -196,6 +199,7 @@ export function createHandlerRegistry(deps: HandlerDeps): HandlerRegistry {
   registerAccountRemoteHandlers(ctx);
   registerAppHandlers(ctx);
   registerSettingsProviderHandlers(ctx);
+  const cancelLiveRecording = registerLiveDictation(ctx);
   registerHarnessHandlers(ctx);
   let sharedSkills = deps.sharedSkills;
   const skills = () => sharedSkills ??= new SharedSkillsStore(path.join(deps.desktop.userDataPath(), 'shared-skills.json'));
@@ -208,6 +212,7 @@ export function createHandlerRegistry(deps: HandlerDeps): HandlerRegistry {
 
   return {
     channels: () => Array.from(handlers.keys()),
+    cancelLiveRecording,
     invoke: invokeChannel,
     assertControlResource: async ({ sessionId, projectRoot }) => {
       const target = sessionId ? sessionFor(sessionId).cwd : projectRoot;

@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { startRealtimeWithTransport } from '../src/main/dictation/realtime';
 
 class MockSocket extends EventEmitter {
-  readyState = WebSocket.CONNECTING;
+  readyState: number = WebSocket.CONNECTING;
   bufferedAmount = 0;
   sent: string[] = [];
   send(value: string) { this.sent.push(value); }
@@ -20,8 +20,9 @@ describe('OpenAI live transcription', () => {
     const pending = startRealtimeWithTransport(sink, 'private-key', 'en', new AbortController().signal, () => socket);
     socket.open();
     const config = JSON.parse(socket.sent[0]);
+    expect(config.type).toBe('session.update');
     expect(config.session).toEqual({ type: 'transcription', audio: { input: { format: { type: 'audio/pcm', rate: 24000 }, transcription: { model: 'gpt-live-transcribe', language: 'en' }, turn_detection: null } } });
-    socket.event({ type: 'transcription_session.updated' });
+    socket.event({ type: 'session.updated' });
     const engine = await pending;
     engine.write(Buffer.from([1, 2]));
     socket.event({ type: 'conversation.item.input_audio_transcription.delta', delta: 'hello' });
@@ -39,7 +40,7 @@ describe('OpenAI live transcription', () => {
     const sink = { preview: vi.fn(), fail: vi.fn() };
     const pending = startRealtimeWithTransport(sink, 'private-key', '', new AbortController().signal, () => socket);
     socket.open();
-    socket.event({ type: 'transcription_session.updated' });
+    socket.event({ type: 'session.updated' });
     const engine = await pending;
     const completion = engine.finish();
     socket.event({ type: 'conversation.item.input_audio_transcription.failed', error: { message: 'secret provider detail' } });

@@ -54,6 +54,14 @@ won't substitute another input. Opening Sound lists devices without capturing au
 are hidden, **Detect microphones** briefly opens and releases the system microphone without recording,
 subject to the same permissions. **Voice** still controls the transcription engine, model, and language.
 
+### Live dictation on desktop
+
+Under **Voice → When to transcribe**, choose **After recording** to keep your existing clip provider or Whisper model. Choose **Live · Apple Speech** on a supported Mac (macOS 26+, installed speech language) for on-device transcription without an API key. An empty language selection uses the Mac’s system language. There is no automatic cloud fallback.
+
+**Live · OpenAI** streams audio to OpenAI and incurs API charges. **Manage OpenAI API key** opens **Providers & keys**: save a key on the built-in OpenAI provider or set `OPENAI_API_KEY` before launching the app. The saved key takes priority. This is a shared provider credential, not ChatGPT subscription authentication; it may also affect Codex billing.
+
+Start with the mic or Ctrl+Shift+Space. Preview words can change; stop to insert the final text, or press Escape to discard. For a command, choose **Composer options → Record voice command**. Confirm “Open settings” or “Show the Git panel” to navigate, or confirm a spoken prompt to send it to the active session without sending the current draft. Only recognition is local in Apple mode; submitting text to a harness still uses that harness’s provider.
+
 **Housekeep** configures `/housekeep` on the desktop. It protects sessions used in the last
 **7 days** by default, counting the latest session creation, update, view, or transcript activity. Save a whole
 number from 0 to 3650; 0 turns off only age protection, not the other protections. The age rule is

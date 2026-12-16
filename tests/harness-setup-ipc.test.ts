@@ -4,6 +4,7 @@ const { listeners, invoke, mainFrame, contents, ownerChannels, ownerDocument } =
   const ownerDocument = 'file:///C:/vocs-fixture/renderer/index.html';
   const mainFrame = { url: ownerDocument, detached: false };
   const ownerChannels = [
+    'dictation:liveStart', 'dictation:liveFrame', 'dictation:liveFinish', 'dictation:liveCancel',
     'harness:login', 'subscriptions:read', 'subscriptions:claudeObserved', 'subscriptions:openUsage', 'control:grant', 'control:local:get', 'control:local:enable', 'control:local:disable',
     'vocsAccount:get', 'vocsAccount:signIn', 'vocsAccount:cancel', 'vocsAccount:refresh', 'vocsAccount:signOut',
     'vocsAccount:hubConnect', 'vocsAccount:hubCancel', 'vocsAccount:hubDisconnect',

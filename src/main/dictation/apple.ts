@@ -1,32 +1,28 @@
-import { app } from 'electron';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import path from 'node:path';
 import type { LiveEngine, LiveSink } from './live-engine';
 
 interface HelperMessage { type: 'preview' | 'final' | 'error'; text?: string; message?: string }
 const MAX_QUEUED_BYTES = 2 * 1024 * 1024;
 
 /** Starts Apple's on-device SpeechAnalyzer helper. Audio remains on stdin and is never persisted. */
-export async function startApple(sink: LiveSink, language: string, signal: AbortSignal): Promise<LiveEngine> {
-  if (process.platform !== 'darwin') throw new Error('Apple live transcription is available only on macOS. Choose Local or Cloud under Settings → Voice.');
+export async function startApple(sink: LiveSink, language: string, signal: AbortSignal, helper: string, platform = process.platform): Promise<LiveEngine> {
+  if (platform !== 'darwin') throw new Error('Apple live transcription is available only on macOS. Choose Local or Cloud under Settings → Voice.');
   if (signal.aborted) throw new Error('Apple live transcription was cancelled.');
-  const helper = helperPath();
   if (!existsSync(helper)) throw new Error('Apple live transcription helper is unavailable. Rebuild or reinstall Vocs Code, then check Settings → Voice.');
 
-  const child = spawn(helper, ['--language', language], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  const child = spawn(helper, ['--language', language], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
   let output = '';
   let failed: Error | undefined;
   let terminal = false;
   let finalText: string | undefined;
   let resolveFinish: ((text: string) => void) | undefined;
   let rejectFinish: ((error: Error) => void) | undefined;
-  const reject = (error: Error) => { rejectFinish?.(error); };
   const fail = (error: Error) => {
     if (failed || (terminal && !resolveFinish)) return;
     failed = error;
-    reject(error);
-    try { sink.fail(error); } catch { /* Consumer teardown must not break child cleanup. */ }
+    rejectFinish?.(error);
+    sink.fail(error);
   };
   const onAbort = () => { fail(new Error('Apple live transcription was cancelled.')); child.kill(); };
   signal.addEventListener('abort', onAbort, { once: true });
@@ -41,7 +37,7 @@ export async function startApple(sink: LiveSink, language: string, signal: Abort
       try { message = JSON.parse(line) as HelperMessage; }
       catch { fail(new Error('Apple live transcription helper returned invalid output.')); child.kill(); continue; }
       if (message.type === 'preview' && typeof message.text === 'string') {
-        try { sink.preview(message.text); } catch { /* Sink teardown may synchronously abort the session. */ }
+        if (!failed && !terminal) sink.preview(message.text);
       } else if (message.type === 'final' && typeof message.text === 'string') {
         finalText = message.text;
       } else if (message.type === 'error') {
@@ -54,8 +50,8 @@ export async function startApple(sink: LiveSink, language: string, signal: Abort
   child.once('close', (code) => {
     signal.removeEventListener('abort', onAbort);
     if (output.trim()) fail(new Error('Apple live transcription helper returned an incomplete response.'));
-    if (!failed && (code !== 0 || finalText === undefined)) fail(new Error('Apple live transcription helper stopped without a final transcript.'));
-    if (resolveFinish && !failed) resolveFinish(finalText!);
+    if (!failed && (code !== 0 || finalText === undefined || !resolveFinish)) fail(new Error('Apple live transcription helper stopped without a final transcript.'));
+    if (resolveFinish && !failed && finalText !== undefined) resolveFinish(finalText);
     if (resolveFinish) rejectFinish = undefined;
   });
 
@@ -88,9 +84,4 @@ export async function startApple(sink: LiveSink, language: string, signal: Abort
       child.kill();
     }
   };
-}
-
-function helperPath(): string {
-  if (app.isPackaged) return path.join(process.resourcesPath, 'apple-live', 'vocs-apple-live');
-  return path.resolve(app.getAppPath(), '../../resources/apple-live/vocs-apple-live');
 }

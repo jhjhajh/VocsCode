@@ -28,6 +28,7 @@ import { canUseSharedSkills, sharedSkillSessionBlocker } from './SharedSkillsVie
 import { ComposerAttachments, fileToAttachment } from './composer/ComposerAttachments';
 import { usePromptCompletion, usePromptSize } from './composer/usePromptCompletion';
 import { ComposerSendControls } from './composer/ComposerSendControls';
+import { confirmVoiceCommand } from './composer/voice-command';
 import { runComposerSlashCommand, SLASH_COMMANDS } from './composer/slash-commands';
 
 export { fileToAttachment };
@@ -481,7 +482,10 @@ export function Composer({ session, attachRef }: { session: SessionMeta; attachR
           <span className="spacer" />
           {(session.queued ?? 0) > 0 && <span className="queued-hint" title="Messages waiting for the current turn">{session.queued}<span className="queued-label"> queued</span></span>}
           <SessionMeter session={session} />
-          {canInvoke('dictation:transcribe') ? <DictationControl ref={dictation} onText={insertDictation} onPhaseChange={onDictationPhaseChange} menuItems={secondaryItems} /> : (
+          {canInvoke('dictation:transcribe') ? <DictationControl
+            key={session.id} ref={dictation} onText={insertDictation} onPhaseChange={onDictationPhaseChange} menuItems={secondaryItems}
+            onCommand={speech => void confirmVoiceCommand(session, speech, () => mounted.current)}
+          /> : (
             <Dropdown align="right" width={260} trigger={() => <button type="button" className="icon-btn" title="Composer options" aria-label="Composer options"><Icon name="more" size={16} /></button>}>
               {secondaryItems}
             </Dropdown>

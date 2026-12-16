@@ -1,130 +1,103 @@
 import WebSocket from 'ws';
+import { deferred, type Deferred } from '../util/async';
 import type { LiveEngine, LiveSink } from './live-engine';
 
-const URL = 'wss://api.openai.com/v1/realtime?intent=transcription';
-const START_TIMEOUT_MS = 15_000;
-const FINISH_TIMEOUT_MS = 30_000;
-const MAX_FRAME_BYTES = 64 * 1024;
-const MAX_QUEUE_BYTES = 1024 * 1024;
-const MAX_SOCKET_BUFFER_BYTES = 2 * 1024 * 1024;
-type Socket = Pick<WebSocket, 'readyState' | 'bufferedAmount' | 'send' | 'close' | 'on' | 'once' | 'removeListener'>;
-export type RealtimeSocketFactory = (url: string, key: string) => Socket;
-const makeSocket: RealtimeSocketFactory = (url, key) => new WebSocket(url, { headers: { Authorization: `Bearer ${key}` } });
-
-export async function startRealtime(sink: LiveSink, apiKey: string, language: string, signal: AbortSignal): Promise<LiveEngine> {
-  return connectRealtime(sink, apiKey, language, signal, makeSocket);
+const ENDPOINT = 'wss://api.openai.com/v1/realtime?intent=transcription';
+interface Socket {
+  readonly bufferedAmount: number;
+  send(value: string): void;
+  close(): void;
+  on(event: 'open' | 'close' | 'error', listener: () => void): void;
+  on(event: 'message', listener: (data: WebSocket.RawData) => void): void;
 }
 
-/** Transport-injected seam for protocol tests; production always uses the fixed OpenAI endpoint. */
-export async function startRealtimeWithTransport(sink: LiveSink, apiKey: string, language: string, signal: AbortSignal, factory: RealtimeSocketFactory): Promise<LiveEngine> {
-  return connectRealtime(sink, apiKey, language, signal, factory);
+export function startRealtime(sink: LiveSink, apiKey: string, language: string, signal: AbortSignal): Promise<LiveEngine> {
+  return startRealtimeWithTransport(sink, apiKey, language, signal, (url, key) =>
+    new WebSocket(url, { headers: { Authorization: `Bearer ${key}` }, maxPayload: 1024 * 1024 }));
 }
 
-async function connectRealtime(sink: LiveSink, apiKey: string, language: string, signal: AbortSignal, factory: RealtimeSocketFactory): Promise<LiveEngine> {
+/** One manually committed turn per connection. Never relay a remote error body to the renderer. */
+export async function startRealtimeWithTransport(sink: LiveSink, apiKey: string, language: string, signal: AbortSignal,
+  factory: (url: string, key: string) => Socket): Promise<LiveEngine> {
   if (!apiKey) throw new Error('An OpenAI API key is required for live transcription.');
-  if (signal.aborted) throw new Error('Live transcription cancelled.');
-  const socket = factory(URL, apiKey);
+  signal.throwIfAborted();
+  const failure = () => new Error('OpenAI live transcription failed.');
+  let socket: Socket;
+  try { socket = factory(ENDPOINT, apiKey); } catch { throw failure(); }
+  const ready = deferred<void>();
+  let final: Deferred<string> | undefined;
   let closed = false;
-  let ready = false;
-  let finishing = false;
-  let terminalError: Error | undefined;
-  let queued: Buffer[] = [];
-  let queuedBytes = 0;
-  let transcript = '';
-  let finishTimer: ReturnType<typeof setTimeout> | undefined;
-  let resolveStart!: () => void;
-  let rejectStart!: (error: Error) => void;
-  let resolveFinish!: (text: string) => void;
-  let rejectFinish!: (error: Error) => void;
-  let finishPromise: Promise<string> | undefined;
-  const startPromise = new Promise<void>((resolve, reject) => { resolveStart = resolve; rejectStart = reject; });
-  // An attached rejection observer ensures a disconnect before finish cannot become unhandled.
-  void startPromise.catch(() => undefined);
-  let startTimer: ReturnType<typeof setTimeout>;
-  const removeAbort = () => signal.removeEventListener('abort', onAbort);
-  const cleanup = () => { clearTimeout(startTimer); if (finishTimer) clearTimeout(finishTimer); removeAbort(); queued = []; queuedBytes = 0; };
-  const terminate = (error: Error, notify: boolean) => {
-    if (closed) return;
+  let preview = '';
+  let timer = setTimeout(() => fail(new Error('OpenAI did not start live transcription in time.')), 15_000);
+  function close() {
     closed = true;
-    terminalError = error;
-    cleanup();
-    try { socket.close(); } catch { /* already closed */ }
-    rejectStart(error);
-    if (finishPromise) rejectFinish(error);
+    clearTimeout(timer);
+    signal.removeEventListener('abort', cancel);
+    socket.close();
+  }
+  function fail(error: Error, notify = true) {
+    if (closed) return;
+    close();
+    ready.reject(error);
+    final?.reject(error);
     if (notify) sink.fail(error);
-  };
-  const genericFailure = () => new Error('OpenAI live transcription failed.');
-  const send = (value: object) => {
-    if (closed || socket.bufferedAmount > MAX_SOCKET_BUFFER_BYTES) throw new Error('Live transcription socket buffer is full.');
-    socket.send(JSON.stringify(value));
-  };
-  const flush = () => {
-    while (!closed && ready && socket.readyState === WebSocket.OPEN && queued.length) {
-      if (socket.bufferedAmount > MAX_SOCKET_BUFFER_BYTES) return terminate(new Error('Live transcription socket buffer is full.'), true);
-      const frame = queued.shift()!;
-      queuedBytes -= frame.length;
-      send({ type: 'input_audio_buffer.append', audio: frame.toString('base64') });
+  }
+  function cancel() { fail(new Error('Live transcription cancelled.'), false); }
+  function send(event: object) {
+    if (closed) return;
+    if (socket.bufferedAmount > 2 * 1024 * 1024) return fail(new Error('Live transcription socket buffer is full.'));
+    try { socket.send(JSON.stringify(event)); } catch { fail(failure()); }
+  }
+  signal.addEventListener('abort', cancel, { once: true });
+  socket.on('error', () => fail(failure()));
+  socket.on('close', () => fail(new Error('OpenAI disconnected during live transcription.')));
+  socket.on('open', () => send({
+    type: 'session.update',
+    session: { type: 'transcription', audio: { input: {
+      format: { type: 'audio/pcm', rate: 24000 },
+      transcription: { model: 'gpt-live-transcribe', ...(language ? { language } : {}) },
+      turn_detection: null
+    } } }
+  }));
+  socket.on('message', raw => {
+    if (closed) return;
+    let event: { type?: unknown; delta?: unknown; transcript?: unknown };
+    try { event = JSON.parse(raw.toString()); } catch { return fail(failure()); }
+    if (!event || typeof event.type !== 'string') return fail(failure());
+    switch (event.type) {
+      case 'session.updated':
+        if (!final) clearTimeout(timer);
+        ready.resolve();
+        break;
+      case 'conversation.item.input_audio_transcription.delta':
+        if (typeof event.delta !== 'string') return fail(failure());
+        preview += event.delta;
+        sink.preview(preview);
+        break;
+      case 'conversation.item.input_audio_transcription.completed':
+        if (!final || typeof event.transcript !== 'string') return fail(failure());
+        close();
+        final.resolve(event.transcript);
+        break;
+      case 'conversation.item.input_audio_transcription.failed':
+      case 'error': fail(failure());
     }
-  };
-  const onAbort = () => terminate(new Error('Live transcription cancelled.'), false);
-  signal.addEventListener('abort', onAbort, { once: true });
-  startTimer = setTimeout(() => terminate(new Error('OpenAI did not start live transcription in time.'), true), START_TIMEOUT_MS);
-  socket.on('open', () => {
-    if (closed) return;
-    try {
-      send({ type: 'transcription_session.update', session: { type: 'transcription', audio: { input: { format: { type: 'audio/pcm', rate: 24000 }, transcription: { model: 'gpt-live-transcribe', ...(language ? { language } : {}) }, turn_detection: null } } } });
-    } catch { terminate(genericFailure(), true); }
   });
-  socket.on('message', (raw: WebSocket.RawData) => {
-    if (closed) return;
-    let event: { type?: string; delta?: string; transcript?: string };
-    try { event = JSON.parse(raw.toString()) as typeof event; } catch { return terminate(genericFailure(), true); }
-    if (event.type === 'transcription_session.updated') {
-      ready = true;
-      clearTimeout(startTimer);
-      resolveStart();
-      flush();
-    } else if (event.type === 'conversation.item.input_audio_transcription.delta') {
-      transcript += event.delta ?? '';
-      sink.preview(transcript);
-    } else if (event.type === 'conversation.item.input_audio_transcription.completed') {
-      transcript = event.transcript ?? transcript;
-      sink.preview(transcript);
-      if (finishing) {
-        closed = true;
-        cleanup();
-        try { socket.close(); } catch { /* already closing */ }
-        resolveFinish(transcript);
-      }
-    } else if (event.type === 'conversation.item.input_audio_transcription.failed' || event.type === 'error') terminate(genericFailure(), true);
-  });
-  socket.on('error', () => terminate(genericFailure(), true));
-  socket.on('close', () => { if (!closed) terminate(new Error('OpenAI disconnected during live transcription.'), true); });
-  try { await startPromise; } catch (error) { throw error; }
-  if (signal.aborted || closed) throw terminalError ?? new Error('Live transcription cancelled.');
+  await ready.promise;
+  signal.throwIfAborted();
+  if (closed) throw failure();
   return {
-    write(pcm: Buffer) {
-      if (closed || finishing || !pcm.length) return;
-      if (pcm.length > MAX_FRAME_BYTES || queuedBytes + pcm.length > MAX_QUEUE_BYTES) return terminate(new Error('Live transcription audio queue is full.'), true);
-      const copy = Buffer.from(pcm);
-      if (ready && queued.length === 0) {
-        try { send({ type: 'input_audio_buffer.append', audio: copy.toString('base64') }); }
-        catch { terminate(genericFailure(), true); }
-      } else { queued.push(copy); queuedBytes += copy.length; }
+    write(pcm) {
+      if (!final) send({ type: 'input_audio_buffer.append', audio: pcm.toString('base64') });
     },
     finish() {
-      if (closed) return Promise.reject(terminalError ?? new Error('Live transcription is closed.'));
-      if (finishPromise) return finishPromise;
-      finishing = true;
-      finishPromise = new Promise<string>((resolve, reject) => { resolveFinish = resolve; rejectFinish = reject; });
-      // Ensure errors before caller awaits still have a rejection observer.
-      void finishPromise.catch(() => undefined);
-      finishTimer = setTimeout(() => terminate(new Error('OpenAI did not finish live transcription in time.'), true), FINISH_TIMEOUT_MS);
-      flush();
-      try { send({ type: 'input_audio_buffer.commit' }); }
-      catch { terminate(genericFailure(), true); }
-      return finishPromise;
+      if (final) return final.promise;
+      if (closed) return Promise.reject(failure());
+      final = deferred<string>();
+      timer = setTimeout(() => fail(new Error('OpenAI did not finish live transcription in time.')), 30_000);
+      send({ type: 'input_audio_buffer.commit' });
+      return final.promise;
     },
-    cancel: onAbort
+    cancel
   };
 }

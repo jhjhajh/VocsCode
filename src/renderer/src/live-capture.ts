@@ -63,7 +63,7 @@ export async function startLiveCapture(
     if (bufferedLength === 0) return;
     const pcm = new Uint8Array(bufferedLength * 2);
     const view = new DataView(pcm.buffer);
-    for (let i = 0; i < bufferedLength; i++) view.setInt16(i * 2, buffered[i], true);
+    for (let i = 0; i < bufferedLength; i++) view.setInt16(i * 2, buffered[i] ?? 0, true);
     bufferedLength = 0;
     onFrame(pcm);
   };
@@ -71,14 +71,14 @@ export async function startLiveCapture(
   try {
     context = new AudioContext({ sampleRate: LIVE_CAPTURE_SAMPLE_RATE });
     const source = context.createMediaStreamSource(stream);
-    processor = context.createScriptProcessor(4096, 1, 1);
+    processor = context.createScriptProcessor(1024, 1, 1);
     processor.onaudioprocess = (event) => {
       if (stopped) return;
       try {
         const samples = event.inputBuffer.getChannelData(0);
         let sum = 0;
         for (let i = 0; i < samples.length; i++) {
-          const sample = Math.max(-1, Math.min(1, samples[i]));
+          const sample = Math.max(-1, Math.min(1, samples[i] ?? 0));
           sum += sample * sample;
           buffered[bufferedLength++] = Math.round(sample < 0 ? sample * 0x8000 : sample * 0x7fff);
           if (bufferedLength === SAMPLES_PER_FRAME) flush();

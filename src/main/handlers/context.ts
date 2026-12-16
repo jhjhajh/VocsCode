@@ -114,6 +114,8 @@ export interface HandlerRegistry {
   /** Every channel this registry serves — the host binds each to its transport. */
   channels(): IpcChannel[];
   invoke(channel: string, req: unknown, actor?: 'user' | 'agent' | 'desktop'): Promise<unknown>;
+  /** A navigated or destroyed desktop document must release its recording. */
+  cancelLiveRecording?(): void;
   /** Shared ordinary-resource guard for typed control operations, not generic IPC dispatch. */
   assertControlResource?(resource: { sessionId?: string; projectRoot?: string }): Promise<void>;
   /** Stops background children the registry owns (Vesta's pi process, Cua preview, dictation, Vocs account). */

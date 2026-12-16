@@ -6,7 +6,7 @@ import { afterPack as graphifyAfterPack, beforePack as graphifyBeforePack } from
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export async function beforePack(context) {
   if (context.electronPlatformName === 'darwin') {
-    const build = spawnSync(process.execPath, [path.join(root, 'scripts', 'build-apple-live.mjs')], { stdio: 'inherit' });
+    const build = spawnSync(process.execPath, [path.join(root, 'scripts', 'build-apple-live.mjs'), '--package'], { stdio: 'inherit' });
     if (build.error) throw build.error;
     if (build.status !== 0) throw new Error(`Apple live helper build failed (${build.status ?? 'signal'}).`);
   }

@@ -107,6 +107,8 @@ describe.runIf(enabled)('electron e2e: dictation', () => {
     // Chromium's fake capture device and auto-accepted permission prompt: a real getUserMedia, no hardware.
     // The fixture never reads real credentials; avoid prompting for the macOS login Keychain.
     const media = ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', ...(process.platform === 'darwin' ? ['--use-mock-keychain'] : [])];
+    // Optional native proof: a synthetic WAV saying “Open the settings panel. Please fix the login bug and run the tests.”
+    const speechFixture = process.platform === 'darwin' && process.env.VOCS_APPLE_SPEECH_FIXTURE;
     app = await electron.launch({
       executablePath: packaged || (require('electron') as string),
       args: packaged ? [`--user-data-dir=${userData}`, ...media] : [path.join(root, 'out', 'main', 'index.js'), `--user-data-dir=${userData}`, ...media],
@@ -392,5 +394,78 @@ describe.runIf(enabled)('electron e2e: dictation', () => {
     await options.click();
     await win.getByRole('menuitem', { name: 'Discard recording', exact: true }).click();
     await expect.poll(() => mic.getAttribute('aria-pressed')).toBe('false');
+
+    if (speechFixture) {
+      // Substitute just the input track, leaving Web Audio capture, IPC and SpeechAnalyzer real.
+      const restoreInput = await win.evaluateHandle(async encoded => {
+        const devices = navigator.mediaDevices;
+        const original = devices.getUserMedia;
+        const context = new AudioContext();
+        const clip = await context.decodeAudioData(Uint8Array.from(atob(encoded), c => c.charCodeAt(0)).buffer);
+        devices.getUserMedia = async () => {
+          const destination = context.createMediaStreamDestination();
+          const source = context.createBufferSource();
+          source.buffer = clip;
+          source.connect(destination);
+          source.start(context.currentTime + 0.25);
+          return destination.stream;
+        };
+        return () => { devices.getUserMedia = original; void context.close(); };
+      }, (await fs.readFile(speechFixture)).toString('base64'));
+      await win.evaluate(async () => {
+        const { dictation } = await window.harness.invoke('settings:get', undefined);
+        if (!dictation) throw new Error('Missing voice settings');
+        await window.harness.invoke('settings:update', { dictation: { ...dictation, live: 'apple', language: 'en' } });
+      });
+      await expect.poll(() => mic.getByTestId('dictation-mode-label').textContent()).toBe('Apple Live');
+      await box.fill('Keep');
+      await mic.click();
+      const live = win.getByTestId('live-voice-preview');
+      await expect.poll(() => live.textContent({ timeout: 2000 }), { timeout: 16_000 }).toMatch(/login bug/i);
+      expect(await box.inputValue()).toBe('Keep');
+      await mic.click();
+      await expect.poll(() => box.inputValue(), { timeout: 10_000 }).toMatch(/^Keep .*login bug/i);
+      await restoreInput.evaluate(restore => restore());
+      await restoreInput.dispose();
+    }
+
+    // Keep Chromium capture and the preload bridge real, but never send audio to a paid service.
+    await app.evaluate(({ ipcMain }) => {
+      for (const op of ['Start', 'Frame', 'Finish', 'Cancel']) ipcMain.removeHandler(`dictation:live${op}`);
+      let frames = 0;
+      let takes = 0;
+      ipcMain.handle('dictation:liveStart', () => { frames = 0; takes++; });
+      ipcMain.handle('dictation:liveFrame', (_event, { pcm }) => {
+        if (!(pcm instanceof Uint8Array) || !pcm.length || pcm.length % 2 || pcm.length > 24_000) throw new Error('Invalid live audio');
+        return { preview: ++frames < 3 ? 'partial' : 'revised words' };
+      });
+      ipcMain.handle('dictation:liveFinish', () => ({ text: takes > 2 ? 'Show the Git panel' : 'finished words' }));
+      ipcMain.handle('dictation:liveCancel', () => undefined);
+    });
+    await win.evaluate(async () => {
+      const { dictation } = await window.harness.invoke('settings:get', undefined);
+      if (!dictation) throw new Error('Missing voice settings');
+      await window.harness.invoke('settings:update', { dictation: { ...dictation, live: 'openai' } });
+    });
+    await expect.poll(() => mic.getByTestId('dictation-mode-label').textContent()).toBe('OpenAI Live');
+    const preview = win.getByTestId('live-voice-preview');
+    await box.fill('Keep');
+    await mic.click();
+    await expect.poll(() => preview.textContent(), { timeout: 15_000 }).toContain('revised words');
+    expect(await box.inputValue()).toBe('Keep');
+    await win.keyboard.press('Escape');
+    await preview.waitFor({ state: 'detached' });
+    expect(await box.inputValue()).toBe('Keep');
+    await mic.click();
+    await expect.poll(() => preview.textContent(), { timeout: 15_000 }).toContain('revised words');
+    await mic.click();
+    await expect.poll(() => box.inputValue()).toBe('Keep finished words');
+    await options.click();
+    await win.getByRole('menuitem', { name: 'Record voice command' }).click();
+    await expect.poll(() => preview.textContent(), { timeout: 15_000 }).toContain('revised words');
+    await mic.click();
+    const confirm = win.getByRole('dialog').filter({ hasText: 'Show the Git panel' });
+    await confirm.getByRole('button', { name: 'Cancel' }).click();
+    expect(await box.inputValue()).toBe('Keep finished words');
   }, 240_000);
 });

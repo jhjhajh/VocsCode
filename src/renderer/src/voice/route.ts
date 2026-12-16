@@ -5,20 +5,13 @@ import { useStore } from '../store';
 import type { VoiceContext } from './turn';
 
 const SELECTION_LIMIT = 2_000;
-const LOCAL_ACTIONS: Record<string, () => void> = {
-  'open Git': () => { const s = useStore.getState(); s.setPanelTab('branches'); s.setGitPanelView('branches'); },
-  'open Changes': () => useStore.getState().setPanelTab('changes'),
-  'open Files': () => useStore.getState().setPanelTab('files'),
-  'open Terminal': () => { const s = useStore.getState(); s.setPanelTab('terminal'); s.focusTerminal(); },
-  'open Usage': () => useStore.getState().setPanelTab('usage'),
-  'open Settings': () => openSettings('general')
-};
+const panels = { git: 'branches', changes: 'changes', files: 'files', terminal: 'terminal', usage: 'usage' } as const;
 
 function currentSession(context: VoiceContext) {
   const state = useStore.getState();
   if (!context.sessionId || state.activeId !== context.sessionId) throw new Error('The voice session changed. Please try again.');
   const session = state.sessions.find(s => s.id === context.sessionId);
-  if (!session || session.archived) throw new Error('The voice session is no longer available.');
+  if (!session || session.archived || state.archiving?.[session.id]) throw new Error('The voice session is no longer available.');
   return { state, session };
 }
 
@@ -36,13 +29,16 @@ export async function routeVoice(context: VoiceContext, speech: string, beforeSe
   const command = speech.trim();
   const normalized = command.toLowerCase().replace(/[.!?]+$/, '').trim();
   if (normalized === 'stop speaking') return 'Stopped speaking.';
-  const aliases: Record<string, string> = {
-    'show the git panel': 'open Git', 'show git': 'open Git',
-    'open git': 'open Git', 'open changes': 'open Changes', 'open files': 'open Files',
-    'open terminal': 'open Terminal', 'open usage': 'open Usage', 'open settings': 'open Settings'
-  };
-  const action = aliases[normalized];
-  if (action) { LOCAL_ACTIONS[action](); return `Opened ${action.slice(5)}.`; }
+  const panel = /^(?:open|show)(?: me)? (?:the )?(git|changes|files|terminal|usage|settings)(?: panel)?$/.exec(normalized)?.[1];
+  if (panel === 'settings') { openSettings('general'); return 'Opened Settings.'; }
+  if (panel && Object.hasOwn(panels, panel)) {
+    const { state } = currentSession(context);
+    if (state.view !== 'chat') state.setView('chat');
+    state.setPanelTab(panels[panel as keyof typeof panels]);
+    if (panel === 'git') state.setGitPanelView('branches');
+    if (panel === 'terminal') state.focusTerminal();
+    return `Opened ${panel.charAt(0).toUpperCase()}${panel.slice(1)}.`;
+  }
 
   if (normalized === 'stop current task' || normalized === 'interrupt session') {
     const { session } = currentSession(context);
@@ -68,7 +64,8 @@ export async function routeVoice(context: VoiceContext, speech: string, beforeSe
     if (state.settings?.agent?.enabled === false) throw new Error('Vox Bot is disabled.');
     if (!canInvoke('agent:send')) throw new Error('Vox Bot is unavailable here.');
     const sessionId = context.sessionId;
-    if (sessionId && useStore.getState().activeId !== sessionId) throw new Error('The voice session changed. Please try again.');
+    if (state.activeId !== sessionId) throw new Error('The voice session changed. Please try again.');
+    if (state.agent.busy || state.agent.unavailable) throw new Error(state.agent.unavailable || 'Vox Bot is busy.');
     beforeSend(prompt);
     await invoke('agent:send', { text: prompt, context: { sessionId: sessionId ?? undefined, view: state.view } });
     return 'Sent to Vox Bot.';

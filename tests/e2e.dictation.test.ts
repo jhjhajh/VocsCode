@@ -467,5 +467,82 @@ describe.runIf(enabled)('electron e2e: dictation', () => {
     const confirm = win.getByRole('dialog').filter({ hasText: 'Show the Git panel' });
     await confirm.getByRole('button', { name: 'Cancel' }).click();
     expect(await box.inputValue()).toBe('Keep finished words');
+
+    // The dedicated assistant must never type into the composer or send a partial utterance.
+    const voice = win.getByTestId('voice-assistant');
+    const key = process.platform === 'win32' ? 'F8' : 'Space';
+    const press = async () => {
+      if (key === 'Space') await win.keyboard.down('Alt');
+      await win.keyboard.down(key);
+      await expect.poll(() => voice.isVisible()).toBe(true);
+      await expect.poll(() => voice.innerText(), { timeout: 12_000 }).toContain('revised words');
+    };
+    const release = async () => {
+      if (key === 'Space') await win.keyboard.up('Alt');
+      await win.keyboard.up(key);
+    };
+    await box.focus();
+    await press();
+    await win.keyboard.press('Escape');
+    await release();
+    expect(await box.inputValue()).toBe('Keep finished words');
+    await press();
+    await release();
+    await win.locator('.panel-tab.active', { hasText: 'Git' }).waitFor({ timeout: 5000 });
+    expect(await box.inputValue()).toBe('Keep finished words');
+    // Supply turns through the real renderer event stream. Never invoke a provider or a real speaker.
+    await app.evaluate(({ BrowserWindow, ipcMain }) => {
+      const contents = BrowserWindow.getAllWindows()[0]!.webContents;
+      contents.send('push:agentState', { busy: false, items: [] });
+      for (const channel of ['dictation:liveFinish', 'sessions:send', 'agent:send']) ipcMain.removeHandler(channel);
+      let turn = 0;
+      ipcMain.handle('dictation:liveFinish', () => ({ text: `Question ${++turn}` }));
+      ipcMain.handle('sessions:send', (_event, { id, input }) => {
+        for (const item of [
+          { id: `ptt-u-${turn}`, kind: 'user', text: input.text },
+          { id: `ptt-a-${turn}`, kind: 'assistant', text: `Session answer ${turn}`, phase: 'final' },
+          { id: `ptt-t-${turn}`, kind: 'turn', status: 'completed' }
+        ]) contents.send('push:sessionEvent', { sessionId: id, ts: Date.now(), event: { type: 'item.upsert', item: { ...item, ts: Date.now() } } });
+      });
+      ipcMain.handle('agent:send', (_event, { text }) => {
+        const user = { id: `vox-u-${turn}`, kind: 'user', text };
+        contents.send('push:agentState', { busy: true, items: [user] });
+        contents.send('push:agentState', { busy: false, items: [user, { id: `vox-a-${turn}`, kind: 'assistant', text: `Vox answer ${turn}` }] });
+      });
+    });
+    const spoken = await win.evaluateHandle(() => {
+      const log: string[] = [];
+      // The test voice is local-only and stays in progress until the next press cancels it.
+      Object.defineProperty(window, 'SpeechSynthesisUtterance', { value: class {
+        constructor(readonly text: string) {}
+        onstart?: () => void;
+        dispatchEvent() { this.onstart?.(); }
+      } });
+      window.speechSynthesis.getVoices = () => [{ name: 'Fixture', lang: 'en-US', localService: true } as SpeechSynthesisVoice];
+      window.speechSynthesis.speak = utterance => { log.push(utterance.text); utterance.dispatchEvent(new Event('start')); };
+      window.speechSynthesis.cancel = () => { if (log.length) log.push('cancel'); };
+      return log;
+    });
+    await voice.getByLabel('Speak replies').check();
+    await press();
+    await release();
+    await expect.poll(() => voice.innerText()).toContain('Session answer 1');
+    await expect.poll(() => spoken.jsonValue()).toContain('Session answer 1');
+    await press();
+    expect(await spoken.jsonValue()).toContain('cancel');
+    await release();
+    await expect.poll(() => voice.innerText()).toContain('Session answer 2');
+    await voice.getByRole('button', { name: 'Vox Bot', exact: true }).click();
+    const hold = voice.getByTestId('voice-hold');
+    await hold.hover();
+    await win.mouse.down();
+    await expect.poll(() => voice.innerText()).toContain('revised words');
+    await win.mouse.up();
+    await expect.poll(() => voice.innerText()).toContain('Vox answer 3');
+    await expect.poll(() => spoken.jsonValue()).toContain('Vox answer 3');
+    expect(await box.inputValue()).toBe('Keep finished words');
+    await spoken.dispose();
+    await voice.getByRole('button', { name: 'Close voice assistant' }).click();
+    await voice.waitFor({ state: 'detached' });
   }, 240_000);
 });

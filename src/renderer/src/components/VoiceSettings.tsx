@@ -5,7 +5,8 @@
 import { useEffect, useState } from 'react';
 import { DEFAULT_DICTATION, DICTATION_IDLE_MINUTES, LOCAL_MODELS, cloudSttFor, localModel, type DictationCompute, type DictationLocalStatus, type DictationSettings } from '../../../shared/dictation';
 import type { AppSettings } from '../../../shared/types';
-import { invoke, on } from '../api';
+import { invoke, on, platform } from '../api';
+import { keyLabel, saveTalkKey, useTalkKey } from '../voice/shortcut';
 import { useStore } from '../store';
 import { Badge, Button, Field, Icon, Spinner } from './ui';
 import { openSettings } from '../settings-nav';
@@ -39,6 +40,7 @@ function mb(bytes: number): string {
 
 export function VoiceSection({ settings }: { settings: AppSettings }) {
   const d = settings.dictation ?? DEFAULT_DICTATION;
+  const shortcut = useTalkKey();
   const toast = useStore((s) => s.toast);
   const update = (patch: Partial<DictationSettings>) => void invoke('settings:update', { dictation: { ...d, ...patch } });
   const [status, setStatus] = useState<DictationLocalStatus | null>(null);
@@ -151,7 +153,16 @@ export function VoiceSection({ settings }: { settings: AppSettings }) {
             </span>
           </div>
         )}
-        {d.live ? <p className="muted">Speak to preview words as you go. Press Esc to discard. For a command, choose Composer options → Record voice command and confirm the result.</p> : <>
+        {d.live ? <>
+          <Field label="Push to talk" hint="In the Voice panel or anywhere in the focused app, hold to talk and release to send to the selected assistant. Esc discards. Choose F8 if your launcher uses Option + Space.">
+            <select value={shortcut} onChange={event => saveTalkKey(event.target.value)}>
+              {platform !== 'win32' && <option value="alt-space">{keyLabel('alt-space')}</option>}
+              <option value="f8">F8</option>
+              <option value="off">Button only</option>
+            </select>
+          </Field>
+          <p className="muted">The composer mic still inserts text without sending. For a command with confirmation, choose Composer options → Record voice command.</p>
+        </> : <>
         {/* Not a <Field>: a <label> would make its text a click target for the first card. */}
         <div className="field">
           <span className="field-label">Transcription mode</span>

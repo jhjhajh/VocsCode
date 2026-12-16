@@ -11,7 +11,6 @@ export function watchVoiceReply(context: VoiceContext, prompt: string, done: (te
     ? initial.transcripts[context.sessionId] ?? []
     : initial.agent.items).map(item => item.id));
   let unsubscribe = () => {};
-  let timer: ReturnType<typeof setTimeout>;
   const complete = (text: string | null) => {
     if (finished) return;
     finished = true;
@@ -19,24 +18,28 @@ export function watchVoiceReply(context: VoiceContext, prompt: string, done: (te
     unsubscribe();
     done(text);
   };
-  unsubscribe = useStore.subscribe(state => {
+  const timer = setTimeout(() => complete(null), REPLY_TIMEOUT_MS);
+  unsubscribe = useStore.subscribe((state, previous) => {
     if (finished) return;
+    if (state.activeId !== context.sessionId) return complete(null);
     if (context.target === 'session') {
-      if (!context.sessionId || state.activeId !== context.sessionId) return complete(null);
+      if (!context.sessionId) return complete(null);
+      if (state.transcripts[context.sessionId] === previous.transcripts[context.sessionId]) return;
       const items = state.transcripts[context.sessionId] ?? [];
-      const user = items.find(item => item.kind === 'user' && !oldIds.has(item.id) && 'text' in item && item.text === prompt);
+      const user = items.find(item => item.kind === 'user' && !oldIds.has(item.id) && item.text === prompt);
       if (!user) return;
       const later = items.slice(items.indexOf(user) + 1);
       const boundary = later.findIndex(item => item.kind === 'user' || item.kind === 'turn');
-      const turn = boundary >= 0 && later[boundary].kind === 'turn' ? later[boundary] : undefined;
+      const turn = later[boundary];
       if (!turn) return;
-      if (turn.status !== 'completed') return complete(null);
+      if (turn.kind !== 'turn' || turn.status !== 'completed') return complete(null);
       const replies = later.slice(0, boundary).filter((item): item is Extract<typeof item, { kind: 'assistant' }> => item.kind === 'assistant' && !item.streaming && item.phase !== 'commentary' && item.phase !== 'plan');
       const reply = replies.at(-1);
       complete(reply?.text || null);
     } else {
+      if (state.agent === previous.agent) return;
       const items = state.agent.items;
-      const userIndex = items.findIndex(item => item.kind === 'user' && !oldIds.has(item.id) && 'text' in item && item.text === prompt);
+      const userIndex = items.findIndex(item => item.kind === 'user' && !oldIds.has(item.id) && item.text === prompt);
       if (userIndex < 0) return;
       const later = items.slice(userIndex + 1);
       const nextUser = later.findIndex(item => item.kind === 'user');
@@ -48,7 +51,6 @@ export function watchVoiceReply(context: VoiceContext, prompt: string, done: (te
       }
     }
   });
-  timer = setTimeout(() => complete(null), REPLY_TIMEOUT_MS);
   return () => {
     if (finished) return;
     finished = true;

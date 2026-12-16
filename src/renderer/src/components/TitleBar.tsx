@@ -16,6 +16,7 @@ import { SwitchHarnessItems } from './SwitchHarness';
 import { SessionTitle } from './SessionTitle';
 import { openSettings } from './SettingsView';
 import { VestaLauncher } from './Vesta';
+import { VoiceAssistant } from './VoiceAssistant';
 import { setUiMode, useMinimalUi, useUiMode } from '../ui-mode';
 import { UI_MODES } from '../../../shared/ui-modes';
 
@@ -60,6 +61,7 @@ export function TitleBar() {
         </button>
       </div>
       <div className="titlebar-trail">
+        <VoiceAssistant />
         <VestaLauncher />
       </div>
       <div className="titlebar-tail">{isWeb && <span className="web-badge">web</span>}</div>

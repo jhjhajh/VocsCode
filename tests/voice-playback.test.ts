@@ -16,7 +16,8 @@ function speechHarness(voices: SpeechSynthesisVoice[] = []) {
     cancel: vi.fn(),
     speak: vi.fn((utterance: FakeUtterance) => utterances.push(utterance)),
     getVoices: vi.fn(() => voices),
-    addEventListener: vi.fn((_name: string, listener: () => void) => { changed = listener; })
+    addEventListener: vi.fn((_name: string, listener: () => void) => { changed = listener; }),
+    removeEventListener: vi.fn(() => { changed = undefined; })
   };
   vi.stubGlobal('window', { speechSynthesis: synthesis });
   vi.stubGlobal('SpeechSynthesisUtterance', FakeUtterance);
@@ -31,9 +32,22 @@ function speechHarness(voices: SpeechSynthesisVoice[] = []) {
 const localVoice = { name: 'Local', localService: true } as SpeechSynthesisVoice;
 const remoteVoice = { name: 'Remote', localService: false } as SpeechSynthesisVoice;
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe('VoicePlayback', () => {
+  it('does not play stale audio if no local voice arrives by the deadline', () => {
+    vi.useFakeTimers();
+    const harness = speechHarness([remoteVoice]);
+    const onError = vi.fn();
+    const playback = new VoicePlayback(vi.fn(), onError);
+    playback.speak('This should expire.');
+    vi.advanceTimersByTime(5001);
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining('No local speech voice'));
+    harness.setVoices([localVoice]);
+    harness.voicesChanged();
+    expect(harness.synthesis.speak).not.toHaveBeenCalled();
+  });
+
   it('waits for locally installed voices and skips code and URLs', () => {
     const harness = speechHarness([remoteVoice]);
     const playback = new VoicePlayback(vi.fn(), vi.fn());

@@ -22,8 +22,8 @@ async function temp(t) {
 
 test('each builder target has the complete pinned non-extra wheel set and its own interpreter', async () => {
   const config = load(await fs.readFile(new URL('../electron-builder.yml', import.meta.url), 'utf8'));
-  assert.equal(config.beforePack, './scripts/graphify-runtime.mjs');
-  assert.equal(config.afterPack, './scripts/graphify-runtime.mjs');
+  assert.equal(config.beforePack, './scripts/packaging-hooks.mjs');
+  assert.equal(config.afterPack, './scripts/packaging-hooks.mjs');
   assert.deepEqual(config.publish, { provider: 'github', releaseType: 'draft' });
   assert.equal(config.npmRebuild, false);
   assert.notEqual(config.nodeGypRebuild, true);

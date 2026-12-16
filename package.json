@@ -17,9 +17,11 @@
     "url": "https://github.com/vocsong/VocsCode/issues"
   },
   "scripts": {
+    "predev": "node scripts/build-apple-live.mjs",
     "dev": "electron-vite dev",
     "setup": "npm install --include=dev && npm run dev",
     "update": "git pull && npm ci --include=dev && npm run build && npm start",
+    "prebuild": "node scripts/build-apple-live.mjs",
     "build": "electron-vite build && npm run build:web",
     "build:web": "vite build --config vite.config.web.ts",
     "preview": "electron-vite preview",

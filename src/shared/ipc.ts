@@ -200,6 +200,10 @@ export interface IpcContract {
    * settings. Keys stay in main; the renderer never sees one.
    */
   'dictation:transcribe': [{ audio: string }, DictationResult];
+  'dictation:liveStart': [{ id: string; mode: 'apple' | 'openai' }, void];
+  'dictation:liveFrame': [{ id: string; pcm: Uint8Array }, { preview: string }];
+  'dictation:liveFinish': [{ id: string }, { text: string }];
+  'dictation:liveCancel': [{ id: string }, void];
   /** Transcription models a provider offers; OpenRouter's list is fetched live. */
   'dictation:cloudModels': [{ provider: string }, { models: { id: string; label: string }[]; error?: string }];
   'dictation:status': [void, DictationLocalStatus];

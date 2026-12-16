@@ -11,7 +11,11 @@ export type DictationEngine = 'cloud' | 'local';
 /** Where the local engine runs: `auto` takes the GPU build when this machine has one we ship. */
 export type DictationCompute = 'auto' | 'gpu' | 'cpu';
 
+export type LiveMode = 'apple' | 'openai';
+
 export interface DictationSettings {
+  /** Opt in separately: an absent live mode retains the current clip engine. */
+  live?: LiveMode;
   /** Cloud by default, so dictating never spends this machine's GPU unless the user switches. */
   engine: DictationEngine;
   /** A provider from Settings → Providers (its stored key is used) and its transcription model. */

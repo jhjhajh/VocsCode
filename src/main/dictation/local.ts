@@ -582,19 +582,22 @@ export class WhisperLocal {
     throw new Error(`The local whisper server ${state.exited ?? 'did not become ready in time'}${tail ? ` (${tail})` : ''}.`);
   }
 
-  async transcribe(wav: Buffer): Promise<string> {
+  async transcribe(wav: Buffer, signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted();
     const cfg = this.opts.config();
     this.clearIdle();
     this.busy++;
     try {
       const url = await this.ensureServer();
+      signal?.throwIfAborted();
       const form = new FormData();
       form.append('file', new Blob([new Uint8Array(wav)], { type: 'audio/wav' }), 'dictation.wav');
       form.append('response_format', 'json');
       form.append('temperature', '0');
       // English-only models ignore anything else; the multilingual ones detect when told `auto`.
       form.append('language', cfg.model.endsWith('.en') ? 'en' : cfg.language || 'auto');
-      const res = await this.fetchImpl(`${url}/inference`, { method: 'POST', body: form, signal: AbortSignal.timeout(INFERENCE_TIMEOUT_MS) });
+      const timeout = AbortSignal.timeout(INFERENCE_TIMEOUT_MS);
+      const res = await this.fetchImpl(`${url}/inference`, { method: 'POST', body: form, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
       const body = await res.text();
       let json: { text?: unknown; error?: unknown } | null = null;
       try {

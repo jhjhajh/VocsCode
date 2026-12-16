@@ -1,16 +1,23 @@
 import { z } from 'zod';
+import { LIVE_MODES } from '../../shared/dictation';
+import type { DictationService } from '../dictation/service';
+import { startWhisper } from '../dictation/live-whisper';
 import { LiveRecording } from '../dictation/live-recording';
 import { resolveProviderApiKey } from '../models/providers';
 import type { HandlerContext } from './context';
 
 const idSchema = z.string().uuid();
 
-export function registerLiveDictation({ deps, handle, onShutdown }: HandlerContext): () => void {
+export function registerLiveDictation({ deps, handle, onShutdown }: HandlerContext, dictation: () => DictationService): () => void {
   const { settings, secrets } = deps;
   const live = new LiveRecording(async (mode, sink, signal) => {
     const config = settings.get();
     const voice = config.dictation;
     if (!voice || voice.live !== mode) throw new Error('Select this live engine in Settings → Voice first.');
+    if (mode === 'whisper') {
+      const local = dictation().local;
+      return startWhisper(sink, (wav, abort) => local.transcribe(wav, abort), signal);
+    }
     if (mode === 'apple') {
       const { startApple } = await import('../dictation/apple');
       signal.throwIfAborted();
@@ -27,7 +34,7 @@ export function registerLiveDictation({ deps, handle, onShutdown }: HandlerConte
     signal.throwIfAborted();
     return startRealtime(sink, key, voice.language, signal);
   });
-  handle('dictation:liveStart', ({ id, mode }) => live.start(idSchema.parse(id), z.enum(['apple', 'openai']).parse(mode)));
+  handle('dictation:liveStart', ({ id, mode }) => live.start(idSchema.parse(id), z.enum(LIVE_MODES).parse(mode)));
   handle('dictation:liveFrame', ({ id, pcm }) => live.frame(idSchema.parse(id), pcm));
   handle('dictation:liveFinish', ({ id }) => live.finish(idSchema.parse(id)));
   handle('dictation:liveCancel', ({ id }) => live.cancel(idSchema.parse(id)));

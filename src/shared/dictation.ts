@@ -11,7 +11,9 @@ export type DictationEngine = 'cloud' | 'local';
 /** Where the local engine runs: `auto` takes the GPU build when this machine has one we ship. */
 export type DictationCompute = 'auto' | 'gpu' | 'cpu';
 
-export type LiveMode = 'apple' | 'openai';
+export const LIVE_MODES = ['apple', 'openai', 'whisper'] as const;
+export type LiveMode = (typeof LIVE_MODES)[number];
+export const LIVE_LABELS: Record<LiveMode, string> = { apple: 'Apple Live', openai: 'OpenAI Live', whisper: 'Whisper Live' };
 
 /** The recording transport and destination are desktop choices, never agent supplied. */
 export function isVoiceOwnerRequest(channel: string, req: unknown): boolean {

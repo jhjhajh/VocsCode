@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { LIVE_LABELS } from '../../../shared/dictation';
 import { invokeErrorMessage, isWeb } from '../api';
 import { startLiveClient } from '../live-client';
 import { openSettings } from '../settings-nav';
@@ -35,6 +36,7 @@ function DesktopVoice() {
   const session = useActiveSession();
   const mode = useStore(s => s.settings?.dictation?.live);
   const shortcut = useTalkKey();
+  const proposal = useStore(s => s.agent.items.some(item => item.kind === 'proposal' && item.proposal.status === 'pending'));
   const [open, setOpen] = useState(false);
   const [target, setTarget] = useState<VoiceTarget>(session ? 'session' : 'vox');
   const [phase, setPhase] = useState<VoicePhase>('idle');
@@ -200,7 +202,10 @@ function DesktopVoice() {
           {(['session', 'vox'] as const).map(value => <button key={value} type="button" disabled={busy} aria-pressed={target === value}
             onClick={() => { reset(); setSelection(''); setTarget(value); }}>{value === 'session' ? 'Current session' : 'Vox Bot'}</button>)}
         </div>
-        <div className="voice-destination">{target === 'session' ? session?.title || 'No active session' : 'App assistant · Pi'} · {mode === 'apple' ? 'Apple Speech' : 'OpenAI audio'}</div>
+        <div className="voice-destination">{target === 'session' ? session?.title || 'No active session' : 'App assistant · Pi'} · {LIVE_LABELS[mode]}</div>
+        {target === 'vox' && proposal && (
+          <button type="button" className="btn" onClick={() => { close(); useStore.getState().openVesta(); }}>Review pending action in Vox Bot</button>
+        )}
         <div className="voice-exchange" aria-live="polite">
           {words && <p className="voice-utterance">{words}</p>}
           {reply && <p>{reply}</p>}

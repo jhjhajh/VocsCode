@@ -5,7 +5,7 @@
  * and the local one, so a GPU busy with something else (a game) never has to be touched.
  */
 import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { DEFAULT_DICTATION, localModel } from '../../../shared/dictation';
+import { DEFAULT_DICTATION, LIVE_LABELS, localModel } from '../../../shared/dictation';
 import { invoke } from '../api';
 import { MAX_DICTATION_SECONDS, bytesToBase64, startRecording, type Recording } from '../dictation';
 import { useStore } from '../store';
@@ -236,10 +236,10 @@ export const DictationButton = forwardRef<DictationHandle, DictationButtonProps>
     };
   }, []);
 
-  const local = dictation.live ? dictation.live === 'apple' : dictation.engine === 'local';
+  const local = dictation.live ? dictation.live !== 'openai' : dictation.engine === 'local';
   const cloudLabel = dictation.live ? 'OpenAI' : providerName ?? dictation.cloud.provider;
-  const localLabel = dictation.live ? 'Apple Speech' : localModel(dictation.local.model)?.label ?? dictation.local.model;
-  const modeLabel = dictation.live ? (local ? 'Apple Live' : 'OpenAI Live') : local ? 'Local' : 'Cloud';
+  const localLabel = dictation.live === 'apple' ? 'Apple Speech' : localModel(dictation.local.model)?.label ?? dictation.local.model;
+  const modeLabel = dictation.live ? LIVE_LABELS[dictation.live] : local ? 'Local' : 'Cloud';
   const starting = phase === 'starting';
   const startupLabel = 'Starting mic…';
   const micTitle =
@@ -336,7 +336,7 @@ export const DictationControl = forwardRef<
     finishAndTranscribe: () => buttonRef.current?.finishAndTranscribe() ?? Promise.resolve(undefined)
   }));
 
-  const local = dictation.engine === 'local';
+  const local = dictation.live ? dictation.live !== 'openai' : dictation.engine === 'local';
   const flipEngine = async () => {
     const engine = local ? 'cloud' : 'local';
     try {
@@ -390,8 +390,8 @@ export const DictationControl = forwardRef<
                 title={dictation.live ? 'Change live transcription in Voice settings' : engineTitle}
               >
                 <span className="menu-item-label">
-                  <Icon name={(dictation.live ? dictation.live === 'apple' : local) ? 'cpu' : 'cloud'} size={14} />
-                  Voice: {dictation.live ? (dictation.live === 'apple' ? 'Apple Live' : 'OpenAI Live') : local ? 'Local' : 'Cloud'}
+                  <Icon name={local ? 'cpu' : 'cloud'} size={14} />
+                  Voice: {dictation.live ? LIVE_LABELS[dictation.live] : local ? 'Local' : 'Cloud'}
                 </span>
               </button>
               {dictation.live && onCommand && phase === 'idle' && (

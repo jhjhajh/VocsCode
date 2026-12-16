@@ -198,8 +198,8 @@ export function createHandlerRegistry(deps: HandlerDeps): HandlerRegistry {
 
   registerAccountRemoteHandlers(ctx);
   registerAppHandlers(ctx);
-  registerSettingsProviderHandlers(ctx);
-  const cancelLiveRecording = registerLiveDictation(ctx);
+  const dictation = registerSettingsProviderHandlers(ctx);
+  const cancelLiveRecording = registerLiveDictation(ctx, dictation);
   registerHarnessHandlers(ctx);
   let sharedSkills = deps.sharedSkills;
   const skills = () => sharedSkills ??= new SharedSkillsStore(path.join(deps.desktop.userDataPath(), 'shared-skills.json'));

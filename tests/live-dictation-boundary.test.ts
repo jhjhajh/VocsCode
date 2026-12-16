@@ -8,12 +8,13 @@ vi.mock('../src/main/dictation/apple', () => ({ startApple: apple }));
 vi.mock('../src/main/dictation/realtime', () => ({ startRealtime: realtime }));
 const id = '21833f23-7d98-4c6f-9996-361054ca2d65';
 const readKey = vi.fn(async () => 'test-only-secret');
-function fixture(live: 'apple' | 'openai' | undefined, baseUrl = 'https://api.openai.com/v1') {
+const local = { transcribe: vi.fn(async () => 'local result') };
+function fixture(live: 'apple' | 'openai' | 'whisper' | undefined, baseUrl = 'https://api.openai.com/v1') {
   const config = {
     dictation: { ...DEFAULT_DICTATION, live, cloud: { provider: 'openai', model: '' } },
     providers: [{ id: 'openai', kind: 'openai', baseUrl, enabled: true, name: 'OpenAI', hasApiKey: true }]
   };
-  return createHandlerRegistry({ runtime: { resource: () => 'test-helper' }, settings: { get: () => config }, secrets: { get: readKey }, log: vi.fn() } as unknown as HandlerDeps);
+  return createHandlerRegistry({ dictation: { local }, runtime: { resource: () => 'test-helper' }, settings: { get: () => config }, secrets: { get: readKey }, log: vi.fn() } as unknown as HandlerDeps);
 }
 beforeEach(() => { vi.clearAllMocks(); });
 
@@ -41,6 +42,16 @@ it('keeps Apple audio local, delivers revisions and cancels when the desktop goe
   registry.cancelLiveRecording?.();
   expect(cancel).toHaveBeenCalledOnce();
   await expect(registry.invoke('dictation:liveFinish', { id }, 'desktop')).rejects.toThrow(/not active/);
+  expect(readKey).not.toHaveBeenCalled();
+  expect(realtime).not.toHaveBeenCalled();
+});
+
+it('routes live Whisper through the local service even if the saved clip destination is cloud', async () => {
+  const registry = fixture('whisper');
+  await registry.invoke('dictation:liveStart', { id, mode: 'whisper' }, 'desktop');
+  await registry.invoke('dictation:liveFrame', { id, pcm: new Uint8Array(24_000).fill(16) }, 'desktop');
+  await expect(registry.invoke('dictation:liveFinish', { id }, 'desktop')).resolves.toEqual({ text: 'local result' });
+  expect(local.transcribe).toHaveBeenCalledOnce();
   expect(readKey).not.toHaveBeenCalled();
   expect(realtime).not.toHaveBeenCalled();
 });

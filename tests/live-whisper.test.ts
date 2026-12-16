@@ -47,6 +47,14 @@ describe('local whisper live engine', () => {
     vi.useRealTimers();
   });
 
+  it('never turns silence into a submitted command, including on release', async () => {
+    const infer = vi.fn(async () => 'Show Git');
+    const engine = startWhisper({ preview: vi.fn(), fail: vi.fn() }, infer, new AbortController().signal);
+    engine.write(Buffer.alloc(48_000));
+    await expect(engine.finish()).resolves.toBe('');
+    expect(infer).not.toHaveBeenCalled();
+  });
+
   it('enforces ten minutes and reports inference failures', async () => {
     const sink = { preview: vi.fn(), fail: vi.fn() };
     const engine = startWhisper(sink, async () => { throw new Error('inference failed'); }, new AbortController().signal);

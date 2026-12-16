@@ -107,7 +107,7 @@ export function VoiceSection({ settings }: { settings: AppSettings }) {
     return status?.gpu ? `Automatic (GPU: ${status.gpu})` : 'Automatic (no supported GPU found, so CPU)';
   };
 
-  const isCloud = d.engine === 'cloud';
+  const isCloud = d.live !== 'whisper' && d.engine === 'cloud';
   const cloudModelLabel = d.cloud.model || kind?.defaultModel || 'custom model';
   const cloudSummary = !provider
     ? `${d.cloud.provider} (missing)`
@@ -134,13 +134,15 @@ export function VoiceSection({ settings }: { settings: AppSettings }) {
         <Field label="When to transcribe" hint={d.live === 'openai'
           ? 'Streams microphone audio to OpenAI. API charges apply; this does not use your ChatGPT subscription.'
           : d.live === 'apple' ? 'Uses installed Apple speech models on this Mac. Audio stays on this device. No API key needed.'
-            : 'Transcribe the recording after you stop, using the engine below.'}>
+            : d.live === 'whisper' ? 'Runs whisper.cpp on this computer. Previews refresh in short batches and show recent speech. The final transcript uses the entire recording.'
+              : 'Transcribe the recording after you stop, using the engine below.'}>
           <select value={d.live ?? ''} onChange={event => {
             const mode = event.target.value;
-            update({ live: mode === 'apple' || mode === 'openai' ? mode : undefined });
+            update({ live: mode === 'apple' || mode === 'openai' || mode === 'whisper' ? mode : undefined });
           }}>
             <option value="">After recording</option>
             {(window.harness.platform === 'darwin' || d.live === 'apple') && <option value="apple">Live · Apple Speech (macOS 26+)</option>}
+            <option value="whisper">Near-live · Whisper (local)</option>
             <option value="openai">Live · OpenAI (gpt-live-transcribe)</option>
           </select>
         </Field>
@@ -154,7 +156,7 @@ export function VoiceSection({ settings }: { settings: AppSettings }) {
           </div>
         )}
         {d.live ? <>
-          <Field label="Push to talk" hint="In the Voice panel or anywhere in the focused app, hold to talk and release to send to the selected assistant. Esc discards. Choose F8 if your launcher uses Option + Space.">
+          <Field label="Push to talk" hint={`Hold to talk in the focused app. Release to send to the selected assistant, or press Esc to discard.${platform === 'win32' ? ' Windows reserves Alt + Space for its window menu.' : ' Choose F8 if your launcher uses Option + Space.'}`}>
             <select value={shortcut} onChange={event => saveTalkKey(event.target.value)}>
               {platform !== 'win32' && <option value="alt-space">{keyLabel('alt-space')}</option>}
               <option value="f8">F8</option>
@@ -226,7 +228,7 @@ export function VoiceSection({ settings }: { settings: AppSettings }) {
         </Field>
       </SettingsGroup>
 
-      {d.live ? null : isCloud ? (
+      {d.live && d.live !== 'whisper' ? null : isCloud ? (
         <SettingsGroup
           id="voice-cloud"
           className="voice-mode-group voice-mode-cloud"

@@ -65,7 +65,8 @@ export class DictationService {
   private settingsChanged(next: AppSettings): void {
     const d = dictationOf(next);
     const running = this.local.activeConfig;
-    if (running && (d.engine === 'cloud' || running.model !== d.local.model || running.compute !== d.local.compute)) void this.local.stop();
+    const useWhisper = d.live ? d.live === 'whisper' : d.engine === 'local';
+    if (running && (!useWhisper || running.model !== d.local.model || running.compute !== d.local.compute)) void this.local.stop();
   }
 
   async transcribe(audio: unknown): Promise<DictationResult> {

@@ -56,6 +56,12 @@ subject to the same permissions. **Voice** still controls the transcription engi
 
 ### Live dictation on desktop
 
+**Voice assistant** is separate from the composer microphone. Choose a live engine, then open **Voice** in the title bar. Select **Current session** for coding or **Vox Bot** for app tasks. With the desktop app focused, hold **Option + Space** on Mac or **F8** on Windows until Listening appears. Release either shortcut key to send once. **Esc** or switching away discards the recording. In Voice settings you can choose F8 or button-only instead. The composer mic still inserts text without submitting.
+
+Try “Show Git”, “Open Terminal” or “Open Settings” for local navigation. “Stop current task” requires confirmation. **Speak replies** uses installed local system voices only. A new press interrupts speech, not the coding task. **Attach selection** includes up to 2,000 characters from a selected file or transcript in your next request. Even with local speech recognition, questions and attached text go to your chosen assistant and may use its configured model provider.
+
+**Near-live · Whisper (local)** uses the existing local model download and shows recent speech in batches, then transcribes the full take on release. On Windows, start with Base English and CPU (x64 or ARM64); supported NVIDIA x64 systems can use CUDA. No transcription API key is required. First use can take longer while the model loads. Mac users need a local whisper-server or can use Apple Speech instead.
+
 Under **Voice → When to transcribe**, choose **After recording** to keep your existing clip provider or Whisper model. Choose **Live · Apple Speech** on a supported Mac (macOS 26+, installed speech language) for on-device transcription without an API key. An empty language selection uses the Mac’s system language. There is no automatic cloud fallback.
 
 **Live · OpenAI** streams audio to OpenAI and incurs API charges. **Manage OpenAI API key** opens **Providers & keys**: save a key on the built-in OpenAI provider or set `OPENAI_API_KEY` before launching the app. The saved key takes priority. This is a shared provider credential, not ChatGPT subscription authentication; it may also affect Codex billing.

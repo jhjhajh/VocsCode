@@ -7,6 +7,7 @@
  * cannot start falls back to the CPU build.
  */
 import { createHash } from 'node:crypto';
+import { startWhisper } from '../src/main/dictation/live-whisper';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
@@ -159,6 +160,19 @@ describe('local dictation engine', () => {
     const local = engine();
     await expect(local.transcribe(wav)).rejects.toThrow('The Base, English model is not downloaded yet.');
     expect(spawned).toHaveLength(0);
+  });
+
+  it('previews and finalizes live audio on the same loopback server with a Windows CPU fixture', async () => {
+    const local = engine();
+    await local.install();
+    const previews: string[] = [];
+    const live = startWhisper({ preview: text => previews.push(text), fail: error => { throw error; } },
+      (audio, signal) => local.transcribe(audio, signal), new AbortController().signal);
+    live.write(Buffer.alloc(48_000, 16));
+    await expect.poll(() => previews, { timeout: 10_000 }).toEqual(['heard a wav in en done']);
+    live.write(Buffer.alloc(48_000, 8));
+    await expect(live.finish()).resolves.toBe('heard a wav in en done');
+    expect(spawned).toHaveLength(1);
   });
 
   it('installs the build and model, then starts one server for every clip and stops it on demand', async () => {

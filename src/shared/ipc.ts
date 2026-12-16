@@ -200,7 +200,7 @@ export interface IpcContract {
    * settings. Keys stay in main; the renderer never sees one.
    */
   'dictation:transcribe': [{ audio: string }, DictationResult];
-  'dictation:liveStart': [{ id: string; mode: 'apple' | 'openai' }, void];
+  'dictation:liveStart': [{ id: string; mode: import('./dictation').LiveMode }, void];
   'dictation:liveFrame': [{ id: string; pcm: Uint8Array }, { preview: string }];
   'dictation:liveFinish': [{ id: string }, { text: string }];
   'dictation:liveCancel': [{ id: string }, void];

@@ -9,6 +9,9 @@ Give desktop users a conversation surface independent of the composer mic. Keep 
 1. Push to talk: hold to capture, release to submit the final utterance once. No always-on mic or automatic silence submission.
 2. Extend the existing fork voice branch. Test locally, push to the fork for MacBook testing, no PR.
 
+3. Default to Option + Space on Mac (release either key), F8 on Windows. Allow F8 or button-only in settings. Keep composer dictation separate.
+4. Offer near-live Whisper with bounded recent previews and full-take final inference via the existing local server. Never fall back to cloud transcription.
+
 Defaults: desktop app in focus, visible Voice launcher and floating controls, app-wide hold shortcut, optional local spoken replies. Reuse the selected live transcription engine, not clip dictation. Use existing session and project context; sharing selected text is explicit. No new dependencies.
 
 ## Behaviour and test seams
@@ -25,10 +28,10 @@ LiveClient, the composer dictation controls, Vox Bot capability manifest and pan
 
 ## Slices
 
-- [ ] S1 — lead: shared turn contract and capture lifecycle (`src/renderer/src/voice/turn.ts`); L0/L1.
-- [ ] S2 after S1 — actions and target routing (`src/renderer/src/voice/route.ts`); L0/L1.
-- [ ] S3 after S1 — spoken replies and interruption (`src/renderer/src/voice/playback.ts`); L0/L1.
-- [ ] S4 after S2 and S3 — lead: launcher, floating controls, shortcut, integration and Electron tests (`src/renderer/src/components/`, `tests/e2e.dictation.test.ts`, docs); L0/L1/L2 and policy checks.
+- [x] S1 — lead: shared turn contract and capture lifecycle (`src/renderer/src/voice/turn.ts`); L0/L1.
+- [x] S2 after S1 — actions and target routing (`src/renderer/src/voice/route.ts`); L0/L1.
+- [x] S3 after S1 — spoken replies and interruption (`src/renderer/src/voice/playback.ts`); L0/L1.
+- [x] S4 after S2 and S3 — lead: launcher, floating controls, shortcut, integration and Electron tests (`src/renderer/src/components/`, `tests/e2e.dictation.test.ts`, docs); L0/L1/L2 and policy checks.
 
 ## Out of scope for this iteration
 

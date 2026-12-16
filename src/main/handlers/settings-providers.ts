@@ -11,7 +11,7 @@ import { isReservedSecretId } from '../secret-ids';
 import { errorMessage } from '../util/async';
 import type { HandlerContext } from './context';
 
-export function registerSettingsProviderHandlers(ctx: HandlerContext): void {
+export function registerSettingsProviderHandlers(ctx: HandlerContext): () => DictationService {
   const { deps, handle, modelCatalog, trackHousekeepWrite, onShutdown } = ctx;
   const { settings, secrets, sessions, terminals } = deps;
 
@@ -182,4 +182,5 @@ export function registerSettingsProviderHandlers(ctx: HandlerContext): void {
     return dictation().removeModel(known.id);
   });
   handle('dictation:stopLocal', () => dictation().stopLocal());
+  return dictation;
 }

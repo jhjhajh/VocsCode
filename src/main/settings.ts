@@ -424,7 +424,7 @@ export function normalizeDictationSettings(stored: unknown): DictationSettings {
   const language = typeof s.language === 'string' && /^[a-z]{2,3}$/.test(s.language.trim().toLowerCase()) ? s.language.trim().toLowerCase() : '';
   const provider = text(cloud.provider, 64) ?? d.cloud.provider;
   return {
-    ...(s.live === 'apple' || s.live === 'openai' ? { live: s.live } : {}),
+    ...(s.live === 'apple' || s.live === 'openai' || s.live === 'whisper' ? { live: s.live } : {}),
     engine: s.engine === 'local' ? 'local' : 'cloud',
     // A provider switched without a model keeps an empty model; the service answers with the provider's default.
     cloud: { provider, model: typeof cloud.model === 'string' ? cloud.model.trim().slice(0, 200) : provider === d.cloud.provider ? d.cloud.model : '' },

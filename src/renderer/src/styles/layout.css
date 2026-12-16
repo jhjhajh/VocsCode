@@ -355,6 +355,7 @@
   -webkit-app-region: no-drag;
 }
 /* Vesta's home when minimized: a quiet chip; filled while its panel is open, pulsing while it works. */
+.voice-launcher,
 .titlebar-vesta {
   display: inline-flex;
   align-items: center;
@@ -368,13 +369,16 @@
   font-size: 12px;
   cursor: pointer;
 }
+.voice-launcher > .icon,
 .titlebar-vesta > .icon {
   color: var(--accent);
 }
+.voice-launcher:hover,
 .titlebar-vesta:hover {
   color: var(--fg);
   border-color: var(--border-strong);
 }
+.voice-launcher.open,
 .titlebar-vesta.open {
   background: var(--accent-soft);
   border-color: color-mix(in srgb, var(--accent) 40%, var(--border));

@@ -185,7 +185,7 @@ function DesktopVoice() {
   const status = speaking ? 'Speaking' : waiting ? 'Waiting for reply…' : labels[phase];
   const hint = keyLabel(shortcut);
   return <>
-    <button type="button" className={`titlebar-vesta voice-launcher${open ? ' open' : ''}`} aria-expanded={open}
+    <button type="button" className={`voice-launcher${open ? ' open' : ''}`} aria-expanded={open}
       aria-label="Voice assistant" title={`Voice assistant · ${hint}`} onClick={() => open ? close() : setOpen(true)}>
       <Icon name="mic" size={14} /><span>Voice</span>
     </button>

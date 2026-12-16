@@ -40,7 +40,10 @@ describe.runIf(enabled)('text & fonts (e2e)', () => {
     await fs.writeFile(path.join(userData, 'settings.json'), seedSettings(project, { theme: 'dark' }));
 
     const launch = async (): Promise<Page> => {
-      app = await electron.launch({ executablePath: require('electron') as string, args: [path.join(root, 'out', 'main', 'index.js')], env: isolatedEnv(userData), timeout: 60_000 });
+      const args = [path.join(root, 'out', 'main', 'index.js')];
+      // A typography-only fixture should never need access to the login Keychain.
+      if (process.platform === 'darwin') args.push('--use-mock-keychain');
+      app = await electron.launch({ executablePath: require('electron') as string, args, env: isolatedEnv(userData), timeout: 60_000 });
       const win = await app.firstWindow();
       failedPage = win;
       await win.waitForSelector('.brand', { timeout: 60_000 });

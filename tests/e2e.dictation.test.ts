@@ -542,7 +542,28 @@ describe.runIf(enabled)('electron e2e: dictation', () => {
     await expect.poll(() => spoken.jsonValue()).toContain('Vox answer 3');
     expect(await box.inputValue()).toBe('Keep finished words');
     await spoken.dispose();
+    // Exercise the Windows default on every host. A lost key-up cannot submit the discarded take.
+    const setShortcut = (value: string) => win.evaluate(key => {
+      localStorage.setItem('vocs.voiceShortcut', key);
+      window.dispatchEvent(new Event('vocs-voice-shortcut'));
+    }, value);
+    await setShortcut('f8');
+    await expect.poll(() => hold.innerText()).toContain('F8');
+    await win.keyboard.down('F8');
+    await expect.poll(() => voice.innerText()).toContain('revised words');
+    await win.evaluate(() => window.dispatchEvent(new Event('blur')));
+    await win.keyboard.up('F8');
+    await expect.poll(() => voice.innerText()).toContain('Ready');
+    await win.keyboard.down('F8');
+    await win.keyboard.down('F8');
+    await expect.poll(() => voice.innerText()).toContain('revised words');
+    await win.keyboard.up('F8');
+    await expect.poll(() => voice.innerText()).toContain('Vox answer 4');
+    await setShortcut('off');
     await voice.getByRole('button', { name: 'Close voice assistant' }).click();
+    await win.keyboard.press('F8');
+    expect(await voice.isVisible()).toBe(false);
+    expect(await box.inputValue()).toBe('Keep finished words');
     await voice.waitFor({ state: 'detached' });
   }, 240_000);
 });

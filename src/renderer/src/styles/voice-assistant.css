@@ -1,3 +1,5 @@
+@layer tokens, reset, base, components, features, themes, modes;
+@layer features {
 .voice-assistant {
   position: fixed;
   z-index: 65;
@@ -53,3 +55,4 @@
 .voice-tools { flex-wrap: wrap; justify-content: space-between; color: var(--fg-muted); font-size: 12px; }
 .voice-tools label { gap: 4px; cursor: pointer; }
 @media (max-width: 800px) { .titlebar-trail .voice-launcher span { display: none; } }
+}

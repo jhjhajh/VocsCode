@@ -47,6 +47,26 @@ describe('local whisper live engine', () => {
     vi.useRealTimers();
   });
 
+  it('coalesces frames arriving during slow inference into one more preview', async () => {
+    vi.useFakeTimers();
+    const first = Promise.withResolvers<string>();
+    const infer = vi.fn(async () => 'updated').mockReturnValueOnce(first.promise);
+    const sink = { preview: vi.fn(), fail: vi.fn() };
+    const engine = startWhisper(sink, infer, new AbortController().signal);
+    try {
+      engine.write(pcm(24_000));
+      await vi.advanceTimersByTimeAsync(1500);
+      engine.write(pcm(12_000));
+      engine.write(pcm(12_000));
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(infer).toHaveBeenCalledOnce();
+      first.resolve('first');
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(infer).toHaveBeenCalledTimes(2);
+      expect(sink.preview).toHaveBeenLastCalledWith('updated');
+    } finally { engine.cancel(); vi.useRealTimers(); }
+  });
+
   it('never turns silence into a submitted command, including on release', async () => {
     const infer = vi.fn(async () => 'Show Git');
     const engine = startWhisper({ preview: vi.fn(), fail: vi.fn() }, infer, new AbortController().signal);

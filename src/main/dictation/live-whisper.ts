@@ -68,6 +68,17 @@ export function startWhisper(
       }
     }
   }
+  function schedulePreview() {
+    if (closed || timer || running) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      const through = bytes;
+      running = preview().finally(() => {
+        running = undefined;
+        if (bytes > through) schedulePreview();
+      });
+    }, PREVIEW_MS);
+  }
   return {
     write(pcm) {
       if (closed) throw new Error('Local recording ended.');
@@ -79,12 +90,7 @@ export function startWhisper(
       chunks.push(pcm);
       bytes += pcm.length;
       heard ||= audible(pcm);
-      if (!timer && !running) {
-        timer = setTimeout(() => {
-          timer = undefined;
-          running = preview().finally(() => { running = undefined; });
-        }, PREVIEW_MS);
-      }
+      schedulePreview();
     },
     async finish() {
       if (closed) throw new Error('Local recording ended.');

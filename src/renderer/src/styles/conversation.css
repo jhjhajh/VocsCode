@@ -2205,6 +2205,8 @@
 }
 @container (max-width: 340px) {
   .composer-send-label { display: none; }
+  /* When Usage is open, keep its percentage and close action, not the redundant ring. */
+  .composer-actions > .session-meter .session-meter-ring > svg { display: none; }
   .composer-actions .dictation .dictation-mic { padding: 0 4px; }
   .composer-actions .pill-model > .icon:last-child,
   .composer-actions .pill-model .pill-effort,

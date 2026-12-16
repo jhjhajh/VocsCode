@@ -1425,7 +1425,7 @@ await import(${JSON.stringify(pathToFileURL(desktopEntry).href)});
 
         // Not just scrollWidth: a wrapped row can have no horizontal overflow. Every visible
         // button must share the same centre line, remain inside the footer, and not overlap a neighbour.
-        await expect.poll(() => footer.evaluate((el) => {
+        const expectSingleRow = (message: string) => expect.poll(() => footer.evaluate((el) => {
           const row = el.getBoundingClientRect();
           const buttons = [...el.querySelectorAll('button')].filter((button) => button.getBoundingClientRect().width > 0 && getComputedStyle(button).visibility !== 'hidden');
           const rects = buttons.map((button) => button.getBoundingClientRect()).sort((a, b) => a.left - b.left);
@@ -1436,7 +1436,8 @@ await import(${JSON.stringify(pathToFileURL(desktopEntry).href)});
             contained: rects.every((r) => r.left >= row.left - 1 && r.right <= row.right + 1 && r.top >= row.top - 1 && r.bottom <= row.bottom + 1),
             separate: rects.every((r, i) => i === 0 || r.left >= rects[i - 1].right - 1)
           };
-        }), { message: `${theme} composer at ${width}px` }).toEqual({ nowrap: true, overflow: true, centred: true, contained: true, separate: true });
+        }), { message }).toEqual({ nowrap: true, overflow: true, centred: true, contained: true, separate: true });
+        await expectSingleRow(`${theme} composer at ${width}px`);
         await box.screenshot({ path: path.join(shots, `session-view-07-crowded-${theme}-${width}.png`) });
 
         if (theme === 'dark' && width === 320) {
@@ -1494,7 +1495,8 @@ await import(${JSON.stringify(pathToFileURL(desktopEntry).href)});
         // The active meter remains a direct way to close Usage even in a narrow busy composer.
         await expect.poll(() => meter.isVisible()).toBe(true);
         expect(await footer.getByRole('switch', { name: 'Keep computer awake' }).isVisible()).toBe(true);
-        await expect.poll(() => footer.evaluate((el) => el.scrollWidth - el.clientWidth), { message: `${theme} composer at ${width}px with Usage open` }).toBeLessThanOrEqual(1);
+        expect(await meter.innerText()).toBe('64%');
+        await expectSingleRow(`${theme} composer at ${width}px with Usage open`);
         await win.locator('.panel-top').getByRole('button', { name: 'Changes', exact: true }).click();
       }
     }

@@ -130,7 +130,10 @@ describe.runIf(enabled)('color themes (e2e)', () => {
     // A settings.json from a build with one flat list of themes: 'blueprint' was Midnight's light side.
     await fs.writeFile(path.join(userData, 'settings.json'), seedSettings(project, { theme: 'blueprint' }));
 
-    app = await electron.launch({ executablePath: require('electron') as string, args: [path.join(root, 'out', 'main', 'index.js')], env: isolatedEnv(userData), timeout: 60_000 });
+    // The palette fixture needs no credentials. Don't block startup on a macOS login Keychain prompt.
+    const args = [path.join(root, 'out', 'main', 'index.js')];
+    if (process.platform === 'darwin') args.push('--use-mock-keychain');
+    app = await electron.launch({ executablePath: require('electron') as string, args, env: isolatedEnv(userData), timeout: 60_000 });
     const win: Page = await app.firstWindow();
     failedPage = win;
     await win.waitForSelector('.brand', { timeout: 60_000 });

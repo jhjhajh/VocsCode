@@ -20,10 +20,10 @@ availability/sign-in only; **Check for updates** checks CLI versions.
 
 | Group | Pages |
 | --- | --- |
-| Workspace | General, Appearance, Shortcuts, Terminal, Sound (desktop only), Voice |
+| Workspace | General, Appearance, Shortcuts, Terminal, Sound, Voice |
 | Agent behavior | Session defaults, Instructions, Vox Bot & utility |
-| Connections | Vocs account, Providers & keys, Harnesses, Pi, ACP agents |
-| System | Import chats, Remote access, Housekeep, About & doctor |
+| Connections | Vocs account, MCP control, Providers & keys, Harnesses, Pi, ACP agents |
+| System | Import chats, Housekeep, About & doctor |
 
 General is the starting point for daily preferences and common destinations. Appearance owns the
 interface mode (Standard, or the minimalist Zen layout), the live theme preview and the theme
@@ -52,7 +52,7 @@ follows your OS input setting. An explicit choice stays in your desktop profile 
 effect on the next recording. If it is unplugged, reconnect it or choose **System default**; Vocs Code
 won't substitute another input. Opening Sound lists devices without capturing audio. If device details
 are hidden, **Detect microphones** briefly opens and releases the system microphone without recording,
-subject to the same permissions. **Voice** still controls the transcription engine, model, and language.
+subject to the same permissions. **Voice** still controls the transcription engine, live transcription, model, and language.
 
 **Housekeep** configures `/housekeep` on the desktop. It protects sessions used in the last
 **7 days** by default, counting the latest session creation, update, view, or transcript activity. Save a whole
@@ -66,7 +66,7 @@ locally, or explicitly ask your configured utility model to assess short convers
 excerpts. Results are recommendations and never archive anything before a separate confirmation.
 Sessions with local files, including Git-ignored files, are left alone. Clean worktrees go to the
 operating system’s Trash (Recycle Bin on Windows), never through permanent deletion. Existing
-branches and transcripts are retained. Housekeep is not available to paired browsers or agents.
+branches and transcripts are retained. Housekeep is not available to agents or MCP controllers.
 
 In the same dialog, choose **Scan worktrees and branches** under **Stranded worktrees and
 branches**. This is a read-only inventory of repositories known to this profile through saved

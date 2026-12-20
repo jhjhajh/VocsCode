@@ -2,6 +2,7 @@
  * Shared transcript item, attachment, approval, and subagent reporting types.
  * Keep this file free of Node/Electron/DOM imports.
  */
+import type { GitMergeMethod } from './git-types';
 import type { HarnessId, ModelRef } from './harness-types';
 import type { SubagentRunMode, SubagentRunStatus } from './subagents';
 import type { UsageTotals } from './usage-types';
@@ -51,6 +52,8 @@ export interface UserInput {
   images?: ImageAttachment[];
   files?: FileAttachment[];
   mode?: SendMode;
+  /** Internal: the literal slash-command block following an app-generated preamble. */
+  commandSuffix?: string;
   /** Internal link to the persisted user item; adapters use it to checkpoint rewindable context. */
   transcriptItemId?: string;
 }
@@ -133,6 +136,8 @@ export type TranscriptItem =
       ts: number;
       level: 'info' | 'warn' | 'error';
       text: string;
+      /** Host-created suggestion, never an approval or an agent permission. */
+      mergeRequest?: MergeCard;
       /** Set while a renderer-local operation (e.g. /pr) is still running; shows a spinner. */
       pending?: boolean;
     }
@@ -159,6 +164,22 @@ export type TranscriptItem =
       ts: number;
       entries: { content: string; status: 'pending' | 'in_progress' | 'completed'; priority?: string }[];
     };
+
+export interface MergeSuggestion {
+  url: string;
+  head: string;
+  base: string;
+  summary: string;
+  reason: string;
+  /** Optional preferred GitHub merge method; the owner still chooses among methods GitHub allows. */
+  method?: GitMergeMethod;
+}
+
+export interface MergeCard extends MergeSuggestion {
+  sessionId: string;
+  source: 'tool' | 'handoff';
+  outcome?: 'dismissed' | 'merged';
+}
 
 export type ApprovalKind = 'command' | 'file_change' | 'tool' | 'permission' | 'question' | 'elicitation';
 

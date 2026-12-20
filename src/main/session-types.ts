@@ -50,6 +50,7 @@ export interface SessionManagerDeps {
   gitnexusProxyPath?: string;
   /** Path to resources/mcp/vocs-memory.mjs, the Layer 2 wiki server. */
   memoryServerPath?: string;
+  mergeServerPath?: string;
   /** userData path, so the memory server can recall session history (search.db). */
   memoryUserData?: string;
   /** Mints a session's intelligence-gateway endpoint and token; null when the gateway is off. */
@@ -67,10 +68,13 @@ export interface SessionManagerDeps {
    * the three harnesses with a system prompt take it at start, the rest through the first message.
    */
   appInstructions?: (harness: HarnessId) => Promise<string | undefined>;
+  /** Cached live Codex catalog models (best-effort) used to supplement Pi's `openai-codex` provider. */
+  cachedCodexModels?: () => Promise<ModelInfo[]>;
   /** Main-process routine lifecycle; absent in hosts without a scheduler. */
   routines?: {
     onSessionIdle(sessionId: string): Promise<void>;
     removeForSession(sessionId: string): Promise<void>;
+    pauseForRetirement(sessionId: string): Promise<void>;
   };
   /** Test seam: how long an ordinary Stop waits for its adapter's disposal before releasing the session. */
   disposeWaitMs?: number;
@@ -132,6 +136,8 @@ export interface ActiveSession {
   adapter: HarnessAdapter;
   /** Input acceptance is not a terminal turn observation (including ordinary source writers). */
   turnPending?: symbol;
+  /** Only a settled assistant message can end a fallback turn with a merge handoff. */
+  mergeHandoffText?: string;
   /** Claude's SDK queue does not report its length through session metadata. */
   routineQueuedBehindClaudeTurn?: symbol;
   turnBuilderScan?: AbortController;
@@ -153,6 +159,12 @@ export interface ActiveSession {
   ongoingSettleTimer: NodeJS.Timeout | null;
   approvals: Map<string, Deferred<ApprovalDecision>>;
   liveItems: Map<string, TranscriptItem>;
+  /** Monotonic per-item mutation revision so settled items are persisted once per revision. */
+  itemRevisions?: Map<string, number>;
+  /** Highest revision durably written to transcript.jsonl for each live item. */
+  persistedRevisions?: Map<string, number>;
+  /** In-flight append promises keyed by item ID, so flushLive awaits instead of double-writing. */
+  inFlightWrites?: Map<string, { rev: number; promise: Promise<void> }>;
   /** First published upsert for each live item, in ascending sequence order. */
   firstUpsertSeq?: Map<string, number>;
   /** Size of the durable history that predates the live upsert sequence. */

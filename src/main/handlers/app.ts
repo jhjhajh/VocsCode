@@ -6,15 +6,15 @@ import { z } from 'zod';
 import { TEXT_EXPORT_MAX_BYTES } from '../../shared/ipc';
 import { HARNESSES } from '../../shared/harness-meta';
 import type { DoctorReport, HarnessAvailability, HarnessId, UpdateState } from '../../shared/types';
-import { isOutsideWorkspace } from '../harness/permissions';
+import { isOutsideWorkspace, requiresPathApproval } from '../harness/permissions';
 import { spawnTool } from '../harness/spawn';
 import { which } from '../runtime';
 import { errorMessage } from '../util/async';
 import { localAbsolutePath, type HandlerContext } from './context';
 
 export function registerAppHandlers(ctx: HandlerContext): void {
-  const { deps, handle, pickedFolders, launchEditor } = ctx;
-  const { settings, secrets, sessions, runtime } = deps;
+  const { deps, handle, pickedFolders, launchEditor, workspaceMeta } = ctx;
+  const { settings, secrets, runtime } = deps;
 
   handle('app:info', () => ({
     version: deps.desktop.appVersion(),
@@ -51,17 +51,21 @@ export function registerAppHandlers(ctx: HandlerContext): void {
 
   // Only open paths scoped to the session: a compromised client must not launch arbitrary files.
   handle('app:openPath', async ({ sessionId, path: p }) => {
-    const m = sessions.get(sessionId);
+    const m = workspaceMeta(sessionId);
     if (!m) return;
-    const target = path.isAbsolute(p) ? p : path.resolve(m.cwd, p);
-    if (isOutsideWorkspace(m.cwd, target, path)) return;
+    // Resolve to one collapsed absolute path before checking and launching: a raw `link/../x`
+    // spelling must neither bypass the containment check nor reach the OS launcher unchanged.
+    const target = path.resolve(m.cwd, p);
+    if (isOutsideWorkspace(m.cwd, target, path) || await requiresPathApproval(m.cwd, target)) return;
     await deps.desktop.openPath(target);
   });
 
   // A local HTML page opens in the browser, inside the session folder or not: the preview can only
   // show its markup. Refusing every other extension keeps this from becoming an arbitrary launcher.
   handle('app:openLocalDocument', async ({ sessionId, path: p }) => {
-    const target = localAbsolutePath(path.isAbsolute(p) ? p : path.resolve(sessions.get(sessionId)?.cwd ?? '', p));
+    const session = workspaceMeta(sessionId);
+    if (!session) return;
+    const target = localAbsolutePath(path.isAbsolute(p) ? p : path.resolve(session.cwd, p));
     if (!target || !/\.(?:html?|xhtml)$/i.test(target)) return;
     try {
       if (!(await fs.lstat(target)).isFile()) return;
@@ -76,7 +80,7 @@ export function registerAppHandlers(ctx: HandlerContext): void {
   // are refused before anything touches the filesystem, so a link cannot make Windows reach out to
   // a remote share.
   handle('app:showInFolder', async ({ sessionId, path: p }) => {
-    if (!sessions.get(sessionId)) return { ok: false, error: 'Session not found' };
+    if (!workspaceMeta(sessionId)) return { ok: false, error: 'Session not found' };
     const target = localAbsolutePath(p);
     if (!target) return { ok: false, error: 'Only local absolute paths can be shown in their folder' };
     try {
@@ -91,10 +95,11 @@ export function registerAppHandlers(ctx: HandlerContext): void {
   // Editor launches are scoped to the session's project root: a compromised renderer cannot use
   // this channel as an arbitrary process launcher. Global skills use their own exact-file channel.
   handle('app:openInEditor', async ({ path: p, line, sessionId }) => {
-    const session = sessions.get(sessionId);
+    const session = workspaceMeta(sessionId);
     if (!session) return { ok: false, error: 'Session not found' };
-    const target = path.isAbsolute(p) ? p : path.resolve(session.cwd, p);
-    if (isOutsideWorkspace(session.config.projectRoot || session.cwd, target, path)) return { ok: false, error: 'Path is outside the session workspace' };
+    const root = session.config.projectRoot || session.cwd;
+    const target = path.resolve(session.cwd, p);
+    if (isOutsideWorkspace(root, target, path) || await requiresPathApproval(root, target)) return { ok: false, error: 'Path is outside the session workspace' };
     return launchEditor(target, line);
   });
 
@@ -177,7 +182,7 @@ export function registerAppHandlers(ctx: HandlerContext): void {
   });
   handle('window:edit', ({ command }) => deps.desktop.edit(command));
 
-  // The renderer reports where the desktop is; a paired browser reads it and follows the push.
+  // The renderer reports where the desktop is; main uses it for unseen-turn marks.
   handle('desktop:setFocus', ({ sessionId }) => deps.desktopFocus?.setSession(sessionId));
   handle('desktop:setVisible', (input) => deps.desktopFocus?.setVisible(z.strictObject({ sessionIds: z.array(z.string()).max(32) }).parse(input).sessionIds));
   handle('desktop:focus', () => deps.desktopFocus?.state() ?? { sessionId: null, at: 0, windowFocused: false });

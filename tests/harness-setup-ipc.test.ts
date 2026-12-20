@@ -4,10 +4,12 @@ const { listeners, invoke, mainFrame, contents, ownerChannels, ownerDocument } =
   const ownerDocument = 'file:///C:/vocs-fixture/renderer/index.html';
   const mainFrame = { url: ownerDocument, detached: false };
   const ownerChannels = [
+    'git:mergeCard', 'git:mergePreview', 'git:mergePullRequest',
     'harness:login', 'subscriptions:read', 'subscriptions:claudeObserved', 'subscriptions:openUsage', 'control:grant', 'control:local:get', 'control:local:enable', 'control:local:disable',
     'vocsAccount:get', 'vocsAccount:signIn', 'vocsAccount:cancel', 'vocsAccount:refresh', 'vocsAccount:signOut',
     'vocsAccount:hubConnect', 'vocsAccount:hubCancel', 'vocsAccount:hubDisconnect',
-    'housekeep:preview', 'housekeep:assess', 'housekeep:apply', 'housekeep:inventory', 'fs:writeText', 'intelligence:view', 'intelligence:promote', 'desktop:setFocus',
+    'housekeep:preview', 'housekeep:assess', 'housekeep:apply', 'housekeep:inventory', 'fs:writeText', 'intelligence:view', 'intelligence:promote', 'desktop:setFocus', 'desktop:setVisible',
+    'analytics:refreshPullRequests', 'pi:firstPromptCommands',
     'sharedSkills:list', 'sharedSkills:read', 'sharedSkills:create', 'sharedSkills:save', 'sharedSkills:review', 'sharedSkills:invoke',
     'skillPack:status', 'skillPack:setEnabled', 'skillPack:dismissNotice', 'bots:status', 'bots:setPreview', 'bots:start'
   ];
@@ -82,7 +84,7 @@ describe('local desktop setup authority', () => {
     await expect(handler(event, undefined)).resolves.toEqual({ ok: true });
     expect(invoke).toHaveBeenCalledExactlyOnceWith('sharedSkills:list', undefined, 'desktop');
   });
-  it.each(['bots:status', 'bots:setPreview', 'bots:start'])('requires the exact attached desktop document for %s', async (channel) => {
+  it.each(['bots:status', 'bots:setPreview', 'bots:start', 'git:mergeCard', 'git:mergePreview', 'git:mergePullRequest'])('requires the exact attached desktop document for %s', async (channel) => {
     const handler = listeners.get(channel)!;
     const event = { sender: contents, senderFrame: mainFrame };
     mainFrame.url = `${ownerDocument}?other`;

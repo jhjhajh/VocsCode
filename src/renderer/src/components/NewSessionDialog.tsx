@@ -4,12 +4,12 @@ import type { AppSettings, EffortLevel, FileAttachment, HarnessId, ImageAttachme
 import { branchNameFromText, branchPrefixOptions, branchSlug, normalizeBranchPrefix } from '../../../shared/branch-prefix';
 import { PERMISSION_MODE_LABELS, SLASH_COMMANDS, closestPermissionMode, effortOptionsFor, permissionModeHint } from '../../../shared/harness-meta';
 import { FAST_MODE_COST_WARNING, fastModeSupport } from '../../../shared/fast-mode';
-import { insertTranscript } from '../../../shared/dictation';
+import { cancelLiveSpan, insertTranscript, updateLiveSpan, type LiveDraftSpan } from '../../../shared/dictation';
 import { modelName as formatModelName } from '../../../shared/model-names';
 import { rememberedModel, resolveNewSessionDefaults, withFolderSessionDefaults } from '../../../shared/session-defaults';
 import { harnessRoutedText, type HarnessCommand } from '../../../shared/harness-commands';
 import { isSharedSkillCommand, parseSharedSkillCommand, sharedSkillSupported, type SharedSkillReceipt } from '../../../shared/shared-skills';
-import { canInvoke, invoke, isWeb, modKey } from '../api';
+import { canInvoke, invoke, modKey } from '../api';
 import { extractDroppedFiles, isFileDrag, readAttachments } from '../attachments';
 import { rememberEffort, rememberWithoutEffort } from '../sessionActions';
 import { useStore } from '../store';
@@ -17,7 +17,7 @@ import { Badge, Button, Field, Icon, Kbd, MenuItem, Modal, Spinner, Toggle } fro
 import { AcpPresetSelect } from './AcpPresetSelect';
 import { ComposerAttachments } from './composer/ComposerAttachments';
 import { usePromptCompletion, usePromptSize } from './composer/usePromptCompletion';
-import { DictationControl, type DictationHandle } from './DictationControl';
+import { DictationControl, type DictationHandle, type DictationPhase } from './DictationControl';
 import { ModelPicker } from './ModelPicker';
 import { FolderPicker } from './FolderPicker';
 import { folderChoices } from '../folderChoices';
@@ -34,12 +34,24 @@ const FIRST_PROMPT_COMMANDS = SLASH_COMMANDS.filter(({ name }) => name === 'skil
 /** How long typing must pause before the first prompt is sent to the background model for a branch name. */
 const NAME_SUGGEST_DELAY_MS = 700;
 
+/** Maps harnesses with npm-distributed CLIs to their `harness:install` target id. */
+const UPDATE_INSTALL_ID: Partial<Record<HarnessId, 'claude' | 'codex' | 'pi' | 'dsh'>> = {
+  claude: 'claude',
+  codex: 'codex',
+  'codex-exec': 'codex',
+  pi: 'pi',
+  acp: 'dsh'
+};
+
 
 export function NewSessionDialog() {
   const settings = useStore((s) => s.settings)!;
   const availability = useStore((s) => s.availability);
+  const harnessUpdates = useStore((s) => s.harnessUpdates);
+  const checkHarnessUpdates = useStore((s) => s.checkHarnessUpdates);
   const availabilityError = useStore((s) => s.availabilityError);
   const refreshAvailability = useStore((s) => s.refreshAvailability);
+  const [updatingCli, setUpdatingCli] = useState(false);
   const close = () => useStore.getState().openNewSession(false);
   const setActive = useStore((s) => s.setActive);
   const toast = useStore((s) => s.toast);
@@ -51,7 +63,8 @@ export function NewSessionDialog() {
   const projectRoot = useStore((s) => s.newSessionRoot) ?? activeSession?.config.projectRoot ?? '';
   const sessions = useStore((s) => s.sessions);
   const initial = resolveNewSessionDefaults(settings, projectRoot);
-  const [harness, setHarness] = useState<HarnessId>(initial.harness);
+  const [needsChoice, setNeedsChoice] = useState(initial.harness === 'native');
+  const [harness, setHarness] = useState<HarnessId>(initial.harness === 'native' ? 'pi' : initial.harness);
   const [piRuntime, setPiRuntime] = useState<PiRuntime>('cli');
   const sdk = harness === 'pi' && piRuntime === 'sdk';
   const sdkPath = sdk ? settings.pi?.sdkPath?.trim() || undefined : undefined;
@@ -106,6 +119,8 @@ export function NewSessionDialog() {
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dictationRef = useRef<DictationHandle>(null);
+  const liveSpanRef = useRef<LiveDraftSpan | null>(null);
+  const dictationPhaseRef = useRef<DictationPhase>('idle');
   const promptId = useId();
   const harnessCardsId = useId();
   const permissionsId = useId();
@@ -122,7 +137,8 @@ export function NewSessionDialog() {
     if (appliedRoot.current === projectRoot) return;
     appliedRoot.current = projectRoot;
     const next = resolveNewSessionDefaults(useStore.getState().settings ?? settings, projectRoot);
-    setHarness(next.harness);
+    setNeedsChoice(next.harness === 'native');
+    setHarness(next.harness === 'native' ? 'pi' : next.harness);
     setPiRuntime('cli');
     setEffort(next.effort);
     setMode(next.permissionMode);
@@ -202,6 +218,7 @@ export function NewSessionDialog() {
     let cancelled = false;
     setModels([]);
     setModelsError(undefined);
+    if (needsChoice) { setModel(undefined); setModelsLoading(false); return; }
     setModelsLoading(!!projectRoot);
     const remembered = rememberedModel(settings, projectRoot, harness);
     setModel(sdk ? undefined : remembered);
@@ -226,9 +243,19 @@ export function NewSessionDialog() {
     return () => {
       cancelled = true;
     };
-  }, [harness, acpAgent, projectRoot, modelRefresh, sdk, sdkPath]);
+  }, [harness, needsChoice, acpAgent, projectRoot, modelRefresh, sdk, sdkPath]);
 
   const catalogs = useStore((s) => s.modelCatalog);
+  const selectedKey = harnessCardKey(selectedCard);
+  const selectedCatalog = needsChoice ? undefined : catalogs[selectedKey as keyof typeof catalogs];
+  // Reflect background stale-while-revalidate refreshes into the open dialog without clobbering
+  // an explicit loading state.
+  useEffect(() => {
+    if (!projectRoot || modelsLoading || !selectedCatalog || selectedCatalog.loading || !selectedCatalog.models.length) return;
+    setModels(selectedCatalog.models);
+    if (!selectedCatalog.error) setModelsError(undefined);
+  }, [projectRoot, modelsLoading, selectedCatalog]);
+
   const acpCommand = settings.acpAgents.find((a) => a.id === acpAgent)?.command;
   const readinessFor = (card: HarnessCard, catalog: { loading: boolean; count: number; error?: string } | undefined) => setupReadiness({
     harness: card.descriptor.id, name: harnessCardSetupName(card), sdk: card.runtime === 'sdk', availability: availability[card.descriptor.id], catalog,
@@ -238,12 +265,11 @@ export function NewSessionDialog() {
     const cached = catalogs[harnessCardKey(card) as keyof typeof catalogs];
     return readinessFor(card, cached && { loading: cached.loading, count: cached.models.length, error: cached.error });
   };
-  const selectedKey = harnessCardKey(selectedCard);
   const selectedReadiness = readinessFor(selectedCard, projectRoot ? { loading: modelsLoading, count: models.length, error: modelsError } : undefined);
   // The checklist replaces the picker only when a session can't start: nothing installed, or no
   // models at all. Anything else that needs attention (signed out with an API route still listing
   // models, an unconfirmed sign-in, saved suggestions) keeps the picker under a one-step notice.
-  const setupStep = selectedReadiness.next;
+  const setupStep = needsChoice ? undefined : selectedReadiness.next;
   // Listed models can belong to another route (an API provider for a signed-out Claude), so any
   // listed model keeps the picker; the notice above it carries the sign-in step.
   const needsSetup = !!setupStep && (setupStep.id === 'install' || (!modelsLoading && models.length === 0));
@@ -313,8 +339,8 @@ export function NewSessionDialog() {
       setSuggesting(false);
     };
   }, [wantsSuggestion, promptText]);
-  const ready = !!projectRoot && !modelsLoading && folderIsRepo !== undefined && (!isolate || !!branchPrefix);
-  const canStartShared = !isWeb && canInvoke('sharedSkills:startSession') && sharedSkillSupported(harness);
+  const ready = !needsChoice && !!projectRoot && !modelsLoading && folderIsRepo !== undefined && (!isolate || !!branchPrefix);
+  const canStartShared = canInvoke('sharedSkills:startSession') && sharedSkillSupported(harness);
   const sharedBlocked = !!(images.length || files.length || goal.trim());
   const listShared = canStartShared && canInvoke('sharedSkills:list') && !sharedBlocked;
   const canSearchProject = !!projectRoot && canInvoke('fs:searchProject');
@@ -322,7 +348,7 @@ export function NewSessionDialog() {
     if (sharedPin && parseSharedSkillCommand(next)?.name !== sharedPin.name) setSharedPin(undefined);
     setPrompt(next);
   };
-  const canListPi = harness === 'pi' && !!projectRoot && !isWeb && canInvoke('pi:firstPromptCommands');
+  const canListPi = harness === 'pi' && !!projectRoot && canInvoke('pi:firstPromptCommands');
   const [piCommands, setPiCommands] = useState<{ projectRoot: string; piRuntime: PiRuntime; entries: HarnessCommand[]; failed?: boolean }>();
   const piCommandsMatch = canListPi && piCommands?.projectRoot === projectRoot && piCommands.piRuntime === piRuntime;
   const localCommands = piCommandsMatch ? piCommands.entries : [];
@@ -355,15 +381,39 @@ export function NewSessionDialog() {
   }, [slashOpen, canListPi, projectRoot, piRuntime, sdk]);
 
   const create = async () => {
-    if (creating || modelsLoading) return;
+    if (needsChoice || creating || modelsLoading) return;
+    if (dictationPhaseRef.current === 'starting' || dictationPhaseRef.current === 'transcribing') return;
     if (!projectRoot) {
       toast('Choose a project folder first.', 'error');
       return;
     }
-    const shared = isSharedSkillCommand(promptText);
-    const skill = shared ? parseSharedSkillCommand(prompt) : null;
-    const routed = harnessRoutedText(promptText, APP_COMMAND_NAMES);
-    const command = /^\/([^\s/]+)/.exec(promptText)?.[1];
+    let effectivePrompt = prompt;
+    if (dictationPhaseRef.current === 'recording' && dictationRef.current) {
+      const el = promptRef.current;
+      const beforeDraft = el?.value ?? prompt;
+      const selStart = el?.selectionStart ?? beforeDraft.length;
+      const selEnd = el?.selectionEnd ?? beforeDraft.length;
+      const said = await dictationRef.current.finishAndTranscribe();
+      const activeSpan = liveSpanRef.current;
+      liveSpanRef.current = null;
+      if (said) {
+        const latestEl = promptRef.current;
+        const base = latestEl?.value ?? beforeDraft;
+        const start = base === beforeDraft ? selStart : (latestEl?.selectionStart ?? base.length);
+        const end = base === beforeDraft ? selEnd : (latestEl?.selectionEnd ?? base.length);
+        effectivePrompt = activeSpan
+          ? updateLiveSpan(base, activeSpan, start, end, said).text
+          : insertTranscript(base, start, end, said).text;
+        updatePrompt(effectivePrompt);
+      } else if (!beforeDraft.trim()) {
+        return;
+      }
+    }
+    const effectivePromptText = effectivePrompt.trim();
+    const shared = isSharedSkillCommand(effectivePromptText);
+    const skill = shared ? parseSharedSkillCommand(effectivePrompt) : null;
+    const routed = harnessRoutedText(effectivePromptText, APP_COMMAND_NAMES);
+    const command = /^\/([^\s/]+)/.exec(effectivePromptText)?.[1];
     if (shared) {
       if (!skill) { toast('Use /skill <name> [task] at the beginning of the prompt.', 'info'); return; }
       if (!canStartShared) { toast('Shared skills are unavailable for this harness or connection.', 'info'); return; }
@@ -424,10 +474,10 @@ export function NewSessionDialog() {
         ...(isolate && base && base !== folderBranches.current ? { worktreeBase: base } : {})
       };
       const meta = skill
-        ? await invoke('sharedSkills:startSession', { ...request, initialPrompt: prompt, revision: sharedPin?.name === skill.name ? sharedPin.revision : undefined })
+        ? await invoke('sharedSkills:startSession', { ...request, initialPrompt: effectivePrompt, revision: sharedPin?.name === skill.name ? sharedPin.revision : undefined })
         : await invoke('sessions:create', {
             ...request,
-            initialPrompt: (routed ?? promptText) || undefined,
+            initialPrompt: (routed ?? effectivePromptText) || undefined,
             initialImages: images.length ? images : undefined,
             initialFiles: files.length ? files : undefined,
             goal: harness === 'antigravity' ? undefined : goal.trim() || undefined
@@ -475,6 +525,39 @@ export function NewSessionDialog() {
       if (!box) return;
       box.focus();
       box.setSelectionRange(caret, caret);
+    });
+  };
+
+  const applyLiveDictation = (said: string, final: boolean) => {
+    const el = promptRef.current;
+    if (!el) return;
+    const current = el.value;
+    const applied = updateLiveSpan(current, liveSpanRef.current, el.selectionStart ?? current.length, el.selectionEnd ?? current.length, said);
+    liveSpanRef.current = final ? null : applied.span;
+    updatePrompt(applied.text);
+    completion.clear();
+    requestAnimationFrame(() => {
+      const box = promptRef.current;
+      if (!box) return;
+      box.focus();
+      box.setSelectionRange(applied.caret, applied.caret);
+    });
+  };
+
+  const cancelLiveDictation = (restore: boolean) => {
+    const span = liveSpanRef.current;
+    liveSpanRef.current = null;
+    if (!restore) return;
+    const el = promptRef.current;
+    if (!el) return;
+    const restored = cancelLiveSpan(el.value, span);
+    if (!restored) return;
+    updatePrompt(restored.text);
+    requestAnimationFrame(() => {
+      const box = promptRef.current;
+      if (!box) return;
+      box.focus();
+      box.setSelectionRange(restored.caret, restored.caret);
     });
   };
 
@@ -540,6 +623,64 @@ export function NewSessionDialog() {
     promptRef.current?.focus();
   };
 
+  const recheckModels = () => {
+    forceModelRefresh.current = true;
+    setModelRefresh((v) => v + 1);
+    void refreshAvailability();
+    if (canInvoke('harness:checkUpdates')) {
+      const checkIds: HarnessId[] = harness === 'pi'
+        ? ['pi', 'codex']
+        : UPDATE_INSTALL_ID[harness]
+          ? [harness]
+          : [];
+      if (checkIds.length) void checkHarnessUpdates(checkIds, { silent: true, background: true });
+    }
+  };
+
+  const cliUpdateNudge = (() => {
+    const own = !sdk ? harnessUpdates[harness] : undefined;
+    const ownInstall = UPDATE_INSTALL_ID[harness];
+    if (own?.newer && own.latest && ownInstall) {
+      return {
+        installId: ownInstall,
+        name: descriptor.name,
+        update: own,
+        suffix: 'update to get newer models'
+      };
+    }
+    if (harness === 'pi' && models.some((m) => m.provider === 'openai-codex') && harnessUpdates.codex?.newer && harnessUpdates.codex.latest && harnessUpdates.codex.updatable) {
+      return {
+        installId: 'codex' as const,
+        name: 'Codex',
+        update: harnessUpdates.codex,
+        suffix: 'update to discover newer Codex models in Pi'
+      };
+    }
+    return null;
+  })();
+
+  const installCliUpdate = async (installId: 'claude' | 'codex' | 'pi' | 'dsh', name: string) => {
+    if (updatingCli) return;
+    setUpdatingCli(true);
+    try {
+      const r = await invoke('harness:install', { id: installId });
+      if (!r.ok) {
+        toast(`Update failed: ${r.log.slice(-400)}`, 'error');
+        return;
+      }
+      toast(`${name} updated; refreshing models…`, 'success');
+      await refreshAvailability();
+      const ids: HarnessId[] = installId === 'codex' ? ['codex', 'codex-exec', 'pi'] : [harness];
+      if (canInvoke('harness:checkUpdates')) await checkHarnessUpdates(ids, { silent: true });
+      forceModelRefresh.current = true;
+      setModelRefresh((v) => v + 1);
+    } catch (e) {
+      toast(`Update failed: ${e instanceof Error ? e.message : String(e)}`, 'error');
+    } finally {
+      setUpdatingCli(false);
+    }
+  };
+
   const titleEl = (
     <span className="ns-header">
       <span className="row gap8">
@@ -571,7 +712,7 @@ export function NewSessionDialog() {
       footer={
         <>
           <span className="muted small ns-summary">
-            {harnessCardLabel(selectedCard)} · {selectedModel?.displayName ?? model?.model ?? (modelsAfterStart ? 'Agent default' : 'Harness default')}
+            {needsChoice ? 'Choose a harness' : <>{harnessCardLabel(selectedCard)} · {selectedModel?.displayName ?? model?.model ?? (modelsAfterStart ? 'Agent default' : 'Harness default')}</>}
             {isolate && branchPreview && <> · <code>{branchPreview}</code></>}
           </span>
           <span className="spacer" />
@@ -591,6 +732,7 @@ export function NewSessionDialog() {
         <section className="ns-col">
           <div className="field">
             <span className="field-label">Harness</span>
+            {needsChoice && <div role="status">Native loop is retired. Choose a harness to start.</div>}
             {availabilityError && <div className="field-hint">Could not check harnesses. <button type="button" className="link-btn" onClick={() => void refreshAvailability()}>Retry</button></div>}
             <div className="harness-cards">
               {HARNESS_GROUPS.map(({ type, cards }) => (
@@ -600,8 +742,7 @@ export function NewSessionDialog() {
                     const { descriptor: h, runtime, name } = card;
                     const key = harnessCardKey(card);
                     const status = card === selectedCard ? selectedReadiness : cardReadiness(card);
-                    // A ready Native card already says Built-in in the group label.
-                    const showStatus = !!availability[h.id] && !(h.id === 'native' && (status.summary === 'Built in' || status.summary === 'Ready'));
+                    const showStatus = !!availability[h.id];
                     const checking = !availability[h.id] && !availabilityError;
                     const statusId = showStatus || checking ? `${harnessCardsId}-${key}` : undefined;
                     const sdkCard = runtime === 'sdk';
@@ -609,13 +750,13 @@ export function NewSessionDialog() {
                       <button
                         key={key}
                         type="button"
-                        className={`harness-card ${card === selectedCard ? 'active' : ''}`}
-                        aria-pressed={card === selectedCard}
+                        className={`harness-card ${!needsChoice && card === selectedCard ? 'active' : ''}`}
+                        aria-pressed={!needsChoice && card === selectedCard}
                         aria-label={harnessCardLabel(card)}
                         aria-describedby={statusId}
                         title={sdkCard ? 'Opt in to the Pi SDK for this chat' : h.tagline}
                         disabled={runtime !== undefined && creating}
-                        onClick={() => { setHarness(h.id); setPiRuntime(runtime ?? 'cli'); }}
+                        onClick={() => { setNeedsChoice(false); setHarness(h.id); setPiRuntime(runtime ?? 'cli'); }}
                       >
                         <span className="harness-card-name" title={name}>{name}</span>
                         <span className="harness-card-status" id={checking ? undefined : statusId}>
@@ -643,8 +784,25 @@ export function NewSessionDialog() {
           <section className="ns-col">
             <div className="ns-model-heading">
               <span className="field-label">Model</span>
-              <Button size="sm" variant="ghost" icon="refresh" disabled={modelsLoading} onClick={() => { forceModelRefresh.current = true; setModelRefresh((v) => v + 1); void refreshAvailability(); }}>Recheck models and sign-in</Button>
+              <Button size="sm" variant="ghost" icon="refresh" disabled={modelsLoading || updatingCli} onClick={recheckModels}>Recheck models and sign-in</Button>
             </div>
+            {cliUpdateNudge && (
+              <div className="ns-model-update" role="status">
+                <span className="muted small">
+                  {cliUpdateNudge.name} {cliUpdateNudge.update.latest} available — {cliUpdateNudge.update.updatable ? cliUpdateNudge.suffix : (cliUpdateNudge.update.reason ?? 'update your runtime to get newer models')}
+                </span>
+                {cliUpdateNudge.update.updatable && canInvoke('harness:install') && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={updatingCli}
+                    onClick={() => void installCliUpdate(cliUpdateNudge.installId, cliUpdateNudge.name)}
+                  >
+                    {updatingCli ? <Spinner size={11} /> : `Update to ${cliUpdateNudge.update.latest}`}
+                  </Button>
+                )}
+              </div>
+            )}
             {needsSetup ? <SetupChecklist key={selectedKey} {...setupProps} /> : <>
             {setupNotice && <SetupChecklist key={selectedKey} {...setupProps} compact />}
             {modelsError && !modelsAfterStart && !sdk && !setupNotice && <p className="muted small ns-model-notice">Any listed suggestions may be fallbacks, not verified account access. If a model is rejected, recheck your sign-in.</p>}
@@ -760,6 +918,9 @@ export function NewSessionDialog() {
                   <DictationControl
                     ref={dictationRef}
                     onText={insertDictation}
+                    onLiveUpdate={applyLiveDictation}
+                    onLiveCancel={cancelLiveDictation}
+                    onPhaseChange={(phase) => { dictationPhaseRef.current = phase; }}
                     optionsLabel="Prompt options"
                     onOpenVoiceSettings={close}
                     disabled={creating}

@@ -18,6 +18,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { _electron as electron, type ElectronApplication, type Page } from 'playwright-core';
 import type { ApprovalRequest, SessionMeta, TranscriptItem } from '../src/shared/types';
 import { expectQuietWindow, isolatedEnv, openNewSession, seedSettings } from './e2e-ui';
+import { offlinePi } from './support/offline-pi';
 
 const enabled = process.env.VOCS_CODE_E2E_UI === '1';
 const root = path.resolve(__dirname, '..');
@@ -64,6 +65,7 @@ describe.runIf(enabled)('electron e2e: dictation', () => {
     await fs.writeFile(
       path.join(userData, 'settings.json'),
       seedSettings(project, {
+        binaries: await offlinePi(userData, [{ id: 'dictation', provider: 'fixture', displayName: 'Dictation fixture' }]),
         providers: [{ id: 'stt-fake', kind: 'openai-compatible', name: 'Fake speech server', baseUrl: `http://127.0.0.1:${port}/v1`, hasApiKey: false, models: [], enabled: true }],
         dictation: { engine: 'cloud', cloud: { provider: 'stt-fake', model: 'fake-whisper' }, local: { model: 'base.en', compute: 'cpu', idleMinutes: 5 }, language: 'en' }
       })
@@ -73,7 +75,7 @@ describe.runIf(enabled)('electron e2e: dictation', () => {
       title: 'Dictation',
       createdAt: T,
       updatedAt: T,
-      config: { harness: 'native', projectRoot: project, permissionMode: 'ask' },
+      config: { harness: 'pi', projectRoot: project, permissionMode: 'ask' },
       cwd: project,
       status: 'idle',
       harnessRef: {},
@@ -110,7 +112,7 @@ describe.runIf(enabled)('electron e2e: dictation', () => {
     app = await electron.launch({
       executablePath: packaged || (require('electron') as string),
       args: packaged ? [`--user-data-dir=${userData}`, ...media] : [path.join(root, 'out', 'main', 'index.js'), `--user-data-dir=${userData}`, ...media],
-      env: isolatedEnv(userData),
+      env: isolatedEnv(userData, { PI_CODING_AGENT_DIR: path.join(userData, 'pi') }),
       timeout: 60_000
     });
     const win: Page = await app.firstWindow();
@@ -392,5 +394,37 @@ describe.runIf(enabled)('electron e2e: dictation', () => {
     await options.click();
     await win.getByRole('menuitem', { name: 'Discard recording', exact: true }).click();
     await expect.poll(() => mic.getAttribute('aria-pressed')).toBe('false');
+
+    // Enable Live transcription from Composer options: words stream into the draft BEFORE Stop is clicked.
+    await options.click();
+    const liveItem = win.getByTestId('dictation-live');
+    await expect.poll(() => liveItem.innerText()).toBe('Live transcription: Off');
+    await liveItem.click();
+    await expect.poll(async () => (await saved()).live).toBe(true);
+
+    const beforeLiveUploads = uploads.length;
+    await box.fill('Live:');
+    await mic.click();
+    await expect.poll(() => mic.getAttribute('aria-pressed'), { timeout: 15_000 }).toBe('true');
+    // Words arrive while the microphone is still open and recording.
+    await expect.poll(() => box.inputValue(), { timeout: 20_000 }).toBe('Live: hello from the fake microphone');
+    expect(await mic.getAttribute('aria-pressed')).toBe('true');
+    expect(uploads.length).toBeGreaterThan(beforeLiveUploads);
+    const liveUpload = uploads[beforeLiveUploads];
+    expect(liveUpload.wav.toString('ascii', 0, 4)).toBe('RIFF');
+    expect(liveUpload.wav.readUInt32LE(24)).toBe(16_000);
+    // Stopping finalizes cleanly without duplicating the live text.
+    await mic.click();
+    await expect.poll(() => mic.getAttribute('aria-pressed'), { timeout: 15_000 }).toBe('false');
+    expect(await box.inputValue()).toBe('Live: hello from the fake microphone');
+
+    // Settings → Voice reflects the saved live toggle and lets the user turn it back off.
+    await win.locator('.sidebar-bottom').getByRole('button', { name: 'Settings', exact: true }).click();
+    await win.getByRole('navigation', { name: 'Settings sections' }).getByRole('button', { name: 'Voice', exact: true }).click();
+    await win.getByTestId('voice-settings').waitFor({ timeout: 15_000 });
+    const liveToggle = win.getByLabel('Live transcription', { exact: true });
+    expect(await liveToggle.isChecked()).toBe(true);
+    await win.locator('label.toggle', { has: liveToggle }).click();
+    await expect.poll(async () => (await saved()).live).toBe(false);
   }, 240_000);
 });

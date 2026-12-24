@@ -1,5 +1,6 @@
 /** Pure ACP event/item translation helpers: commands, tool hints/diffs, prompt blocks, and stop-reason mapping. */
 import type { HarnessCommand } from '../../shared/harness-commands';
+import { imageMimeType } from '../../shared/image-files';
 import type { FileChange, TranscriptItem, UserInput } from '../../shared/types';
 import { truncate } from '../util/async';
 import { makeFileChange } from '../util/file-changes';
@@ -47,6 +48,17 @@ export function acpChangesFromContent(cwd: string, content: unknown[] | undefine
   return out.length ? out : undefined;
 }
 
+/** The text blocks of a tool call's content, one per line. */
+export function acpContentText(content: unknown[] | null | undefined): string {
+  return (content ?? [])
+    .map((c) => {
+      const cc = c as { type: string; content?: { type: string; text?: string } };
+      return cc.type === 'content' && cc.content?.type === 'text' ? cc.content.text ?? '' : '';
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
 export interface AcpToolCallUpdate {
   toolCallId: string;
   name?: string | null;
@@ -78,13 +90,7 @@ export function applyAcpToolUpdate(
   if (t.status) item.status = t.status === 'completed' ? 'done' : t.status === 'failed' || t.status === 'cancelled' ? 'error' : 'running';
   const changes = acpChangesFromContent(cwd, t.content ?? undefined);
   if (changes) item.changes = changes;
-  const textOut = (t.content ?? [])
-    .map((c) => {
-      const cc = c as { type: string; content?: { type: string; text?: string } };
-      return cc.type === 'content' && cc.content?.type === 'text' ? cc.content.text ?? '' : '';
-    })
-    .filter(Boolean)
-    .join('\n');
+  const textOut = acpContentText(t.content);
   if (textOut) item.output = truncate(textOut, 40_000);
   else if (t.rawOutput !== undefined && item.status !== 'running' && !item.output) {
     item.output = truncate(typeof t.rawOutput === 'string' ? t.rawOutput : JSON.stringify(t.rawOutput, null, 2), 40_000);
@@ -92,6 +98,15 @@ export function applyAcpToolUpdate(
   if (!item.changes && t.locations?.length && item.hint === 'edit') {
     item.changes = t.locations.map((l) => ({ path: l.path, kind: 'update' as const }));
   }
+  // ACP leaves `rawInput` to each agent, so a viewed picture is named reliably only by its location.
+  // Updates carry only what changed, so the locations can arrive before the kind that explains them.
+  // A list that does arrive replaces the last one, even when it is empty.
+  if (t.locations) {
+    const images = t.locations.map((l) => l.path).filter((p) => imageMimeType(p));
+    // An emptied list stays as such: dropping the field would fall back to the original input.
+    if (images.length || item.imagePaths) item.imagePaths = images;
+  }
+  if (item.imagePaths && item.hint && item.hint !== 'read' && item.hint !== 'other') delete item.imagePaths;
 }
 
 export function buildAcpPromptBlocks(

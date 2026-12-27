@@ -9,6 +9,8 @@
  *   neutral/amber chip shown when the parent turn is not actively running, surfacing detached
  *   jobs, running terminal commands, or lingering child servers without claiming the agent is
  *   still thinking.
+ * - A bot's open jobs, in its own chat only: they run in their own sessions, so they show whether
+ *   or not the bot itself is doing anything.
  */
 import { useEffect, useState } from 'react';
 import type { OngoingItem, SessionMeta } from '../../../shared/types';
@@ -17,6 +19,8 @@ import { isBuilderSupervisor, type SessionOngoingProcess } from '../../../shared
 import { canInvoke, invoke } from '../api';
 import { fmtDuration } from '../format';
 import { useStore } from '../store';
+import { useOpenJobs } from '../store/bots';
+import { BotJobsStrip } from './bots/BotJobsStrip';
 import { PullRequestStatus } from './PullRequestStatus';
 import { Button, Icon, Spinner } from './ui';
 
@@ -49,9 +53,10 @@ function itemMeta(item: OngoingItem, now: number): string {
   return parts.join(' · ');
 }
 
-export function OngoingActivityStrip({ session, pullRequest }: { session: SessionMeta; pullRequest?: SessionMeta['pullRequest'] }) {
-  const autonomous = session.ongoing ?? EMPTY_ONGOING;
-  const sessionProcesses = useStore((s) => s.processSummary?.bySession?.[session.id] ?? EMPTY_PROCS);
+/** `plain` leaves out background work and processes: a bot's chat says so in its own status line. Its jobs stay. */
+export function OngoingActivityStrip({ session, pullRequest, plain = false, onJobsHeight }: { session: SessionMeta; pullRequest?: SessionMeta['pullRequest']; plain?: boolean; onJobsHeight?: (height: number) => void }) {
+  const autonomous = plain ? EMPTY_ONGOING : session.ongoing ?? EMPTY_ONGOING;
+  const sessionProcesses = useStore((s) => (plain ? undefined : s.processSummary?.bySession?.[session.id]) ?? EMPTY_PROCS);
   const parentRunning = session.status === 'running' || session.status === 'starting';
   // During an active parent turn, live tool cards already represent foreground shell commands
   // under the harness root; still surface detached jobs and terminal-tab commands right away,
@@ -61,6 +66,7 @@ export function OngoingActivityStrip({ session, pullRequest }: { session: Sessio
     (!hasBuilder || !isBuilderSupervisor(p)) && (!parentRunning || p.detached || !!p.terminalId));
   const hasAutonomous = autonomous.length > 0;
   const hasProcesses = processes.length > 0;
+  const jobs = useOpenJobs(session);
 
   const [expanded, setExpanded] = useState(true);
   const [procsExpanded, setProcsExpanded] = useState(false);
@@ -76,7 +82,7 @@ export function OngoingActivityStrip({ session, pullRequest }: { session: Sessio
     return () => clearInterval(timer);
   }, [hasAutonomous, hasProcesses]);
 
-  if (!hasAutonomous && !hasProcesses && !pullRequest) return null;
+  if (!hasAutonomous && !hasProcesses && !jobs.length && !pullRequest) return null;
 
   const stopSubagent = async (runId: string) => {
     setStopping((prev) => new Set(prev).add(runId));
@@ -303,6 +309,7 @@ export function OngoingActivityStrip({ session, pullRequest }: { session: Sessio
           )}
         </div>
       )}
+      {jobs.length > 0 && <BotJobsStrip key={session.id} jobs={jobs} onHeight={onJobsHeight} />}
       {pullRequest && <PullRequestStatus pullRequest={pullRequest} />}
     </div>
   );

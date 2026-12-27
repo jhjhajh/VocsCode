@@ -32,6 +32,7 @@ export function UserMessage({ item, sessionId, canEdit = true, onImageExpand }: 
   const [draft, setDraft] = useState(item.text);
   const [rerunning, setRerunning] = useState(false);
   const toast = useStore((s) => s.toast);
+  const plain = useContext(TranscriptSessionContext)?.plain;
 
   const copy = async () => {
     try {
@@ -66,13 +67,24 @@ export function UserMessage({ item, sessionId, canEdit = true, onImageExpand }: 
     }
   };
 
+  // What the app told a bot is context, not something anyone said: one line that opens.
+  if (item.bot?.kind === 'update' || item.bot?.kind === 'checkin') {
+    return (
+      <details className="bot-update" data-testid="bot-update">
+        <summary><Icon name={item.bot.kind === 'checkin' ? 'clock' : 'refresh'} size={13} /> <span>{item.bot.kind === 'checkin' ? 'Checked in' : `Update${item.bot.title ? ` · ${item.bot.title}` : ''}`}</span><Stamp ts={item.ts} className="info-time" /></summary>
+        <pre>{item.text}</pre>
+      </details>
+    );
+  }
+
   return (
     <div className="msg msg-user">
       <div className="msg-bubble">
-        {item.queuedAs && item.queuedAs !== 'now' && <Badge tone="blue">{item.queuedAs}</Badge>}
+        {item.queuedAs && item.queuedAs !== 'now' && !plain && <Badge tone="blue">{item.queuedAs}</Badge>}
         {item.sharedSkill && <Badge tone="neutral" title={`Shared skill revision ${item.sharedSkill.revision}`}>Shared skill: {item.sharedSkill.name}</Badge>}
         {item.routine && <Badge tone="neutral">Routine · {item.routine.name}</Badge>}
-        {editing && !item.routine ? (
+        {item.bot && <Badge tone="neutral">From {item.bot.name}</Badge>}
+        {editing && !item.routine && !item.bot ? (
           <div className="msg-edit">
             <textarea aria-label="Edit message" value={draft} onChange={(e) => setDraft(e.target.value)} rows={Math.max(2, Math.min(8, draft.split('\n').length))} autoFocus />
             <div className="msg-edit-actions">
@@ -112,7 +124,7 @@ export function UserMessage({ item, sessionId, canEdit = true, onImageExpand }: 
       <div className="msg-user-meta">
         <Stamp ts={item.ts} />
         <button type="button" className="msg-action" title="Copy message" aria-label="Copy message" onClick={() => void copy()}><Icon name="copy" size={14} /></button>
-        {sessionId && canEdit && !item.sharedSkill && !item.routine && <button type="button" className="msg-action" title="Edit and rerun message" aria-label="Edit and rerun message" onClick={() => setEditing(true)} disabled={rerunning}><Icon name="edit" size={14} /></button>}
+        {sessionId && canEdit && !item.sharedSkill && !item.routine && !item.bot && <button type="button" className="msg-action" title="Edit and rerun message" aria-label="Edit and rerun message" onClick={() => setEditing(true)} disabled={rerunning}><Icon name="edit" size={14} /></button>}
       </div>
     </div>
   );
@@ -123,6 +135,8 @@ interface AssistantMessageProps {
   sessionId: string;
   showThinking: boolean;
   onImageExpand: OnImageExpand;
+  /** The words alone; whoever draws them adds the time and the copy button. */
+  bare?: boolean;
 }
 
 export function AssistantMessage(props: AssistantMessageProps) {
@@ -144,6 +158,7 @@ function AssistantMessageBody({
   sessionId,
   showThinking,
   onImageExpand,
+  bare = false,
   cwd,
   canOpenPr,
   githubRepo
@@ -199,7 +214,7 @@ function AssistantMessageBody({
   // own: open while it streams with no prose yet, one collapsed toggle once it is done.
   const thinkingLive = !item.text && !!item.thinking && !!item.streaming;
   const expanded = open ?? thinkingLive;
-  const copyable = !item.streaming && item.text.trim() !== '';
+  const copyable = !bare && !item.streaming && item.text.trim() !== '';
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(item.text);
@@ -209,11 +224,11 @@ function AssistantMessageBody({
     }
   };
   return (
-    <div className={`msg msg-assistant ${item.phase === 'plan' ? 'msg-plan' : ''}`}>
+    <div className={`msg msg-assistant ${item.phase === 'plan' && !bare ? 'msg-plan' : ''}`}>
       {/* One time per row. A finished reply shows it beside its copy button; a row without one
           (streaming, reasoning only, web) floats it into the right-hand column the step times share,
           so it costs no height: on the reasoning toggle's line, else beside the first line of prose. */}
-      {!copyable && <Stamp ts={item.ts} className="msg-stamp" />}
+      {!copyable && !bare && <Stamp ts={item.ts} className="msg-stamp" />}
       {item.thinking && showThinking && (
         <div className={`thinking ${expanded ? 'open' : ''}`}>
           <button type="button" className="thinking-toggle" aria-expanded={expanded} onClick={() => setOpen(!expanded)}>
@@ -223,7 +238,7 @@ function AssistantMessageBody({
         </div>
       )}
       {item.text && <div key={`${sessionId}:${cwd}`} ref={body} className={`md ${item.streaming ? 'streaming' : ''}`} dangerouslySetInnerHTML={markup} />}
-      {item.phase === 'plan' && <Badge tone="purple">plan</Badge>}
+      {item.phase === 'plan' && !bare && <Badge tone="purple">plan</Badge>}
       {copyable && (
         <div className="msg-foot">
           <button type="button" className="msg-action msg-copy-response" title="Copy response" aria-label="Copy response" onClick={() => void copy()}>

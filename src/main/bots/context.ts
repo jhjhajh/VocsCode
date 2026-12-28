@@ -40,6 +40,14 @@ export interface BotWaits {
   pauseMs: number;
   /** An answer to a tool can't have been read before this, so what is called sooner was called without it. */
   readMs: number;
+  /** How long cleaning up may go without getting anywhere before it is given up. One Git command may take a minute. */
+  stuckMs: number;
+  /** How long whoever asked for a clean-up waits to hear how it went. A bot’s tool has to answer within two minutes. */
+  answerMs: number;
+  /** After which waits a clean-up that ran into something passing, such as an open file, is tried again before the user hears of it. */
+  tidyMs: readonly number[];
+  /** How often the clock is looked at while something waits for a usage limit to reset. */
+  limitMs: number;
 }
 
 export interface BotsDeps {
@@ -47,13 +55,17 @@ export interface BotsDeps {
   store: BotStore;
   sessions: BotSessions;
   settings: () => AppSettings;
-  routines: Pick<RoutineScheduler, 'add'>;
+  routines: Pick<RoutineScheduler, 'add' | 'list' | 'remove'>;
   github: BotGitHub;
   /** resources/mcp/vocs-bots.mjs */
   serverPath: string;
   trash?: (dir: string) => Promise<void>;
   /** Ends what these sessions started and left running, such as a dev server. */
   endProcesses?: (sessionIds: readonly string[]) => Promise<void>;
+  /** When a session's own commands last did something, 0 if never. `clear`: they can be seen, so otherwise they are quiet. Undefined if nothing can be told right now. */
+  lastSign?: (sessionId: string) => { at: number; clear: boolean } | undefined;
+  /** What a session left running, as of a look after `since`, whether or not its harness knows. */
+  leftRunning?: (sessionId: string, since: number) => string[];
   /** Profiles of other copies of the app: their sessions use worktrees of the same repositories. */
   otherProfiles?: readonly string[];
   notify: (sessionId: string, title: string, body: string, sound?: NotificationSoundEvent) => void;
@@ -88,7 +100,7 @@ export class BotContext {
   private readonly background = new Map<string, { ids: readonly string[]; over?: number | undefined }>();
 
   constructor(readonly deps: BotsDeps) {
-    this.waits = deps.waits ?? { settleMs: 1500, continueMs: 20_000, batchMs: 1200, pollMs: 60_000, retryMs: 60_000, pauseMs: 5000, readMs: 1000 };
+    this.waits = deps.waits ?? { settleMs: 1500, continueMs: 20_000, batchMs: 1200, pollMs: 60_000, retryMs: 60_000, pauseMs: 5000, readMs: 1000, stuckMs: 180_000, answerMs: 20_000, tidyMs: [10_000, 60_000, 300_000], limitMs: 10_000 };
   }
 
   now(): number { return this.deps.now?.() ?? Date.now(); }

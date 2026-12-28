@@ -2,11 +2,13 @@ import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { BOT_COLORS, BOT_HARNESSES, BOT_LIMITS, BOT_PROACTIVITY, type Bot, type BotJob, type BotRestorePoint, type BotSuggestion } from '../../shared/bots';
+import { BOT_COLORS, BOT_HARNESSES, BOT_HELD, BOT_LIMITS, BOT_PROACTIVITY, type Bot, type BotJob, type BotRestorePoint, type BotSuggestion } from '../../shared/bots';
+import type { BotPause } from '../../shared/bot-limits';
 import type { PermissionMode } from '../../shared/types';
 import type { Logger } from '../log';
 import { errorMessage } from '../util/async';
 import { writeJson } from '../util/fs';
+import { explainOld } from './cleanup';
 import { BOT_STORE_FILENAME } from './private-files';
 
 /** Something a bot has not been told yet. */
@@ -20,6 +22,8 @@ export interface BotEvent {
   text: string;
   /** Told with the next update or message, but not a reason to wake the bot. */
   quiet?: boolean;
+  /** The user or a routine asked for it, so it is told even to a bot whose updates are off. */
+  owed?: boolean;
   /** The message it went out with, and the last turn that had ended by then. It is gone once the message's own turn ended well. */
   given?: { item: string; after?: string };
   at: number;
@@ -38,6 +42,8 @@ export interface BotState {
   schedules: string[];
   /** What the user typed to a bot, or to one of its jobs, until it has arrived there. */
   unread: { botId: string; jobId?: string; item: string; text: string }[];
+  /** Accounts that are out of usage. */
+  pauses: BotPause[];
 }
 
 const text = (max: number) => z.string().max(max);
@@ -61,7 +67,7 @@ export const profileSchema = z.strictObject({
 });
 
 const memory = z.object({ id: z.string(), text: text(BOT_LIMITS.memory), by: z.enum(['you', 'bot']), at: time });
-const bot = profileSchema.extend({ id: z.string().min(1), createdAt: time, updatedAt: time, archived: z.boolean().optional(), chatSessionId: z.string().nullable(), memory: z.array(memory) });
+const bot = profileSchema.extend({ id: z.string().min(1), createdAt: time, updatedAt: time, archived: z.boolean().optional(), held: z.boolean().optional(), chatSessionId: z.string().nullable(), memory: z.array(memory) });
 const place = z.object({ path: z.string(), branch: z.string() });
 const job = z.object({
   id: z.string().min(1), botId: z.string().min(1), title: z.string(), brief: z.string(), projectRoot: z.string().min(1), effort: effort.optional(),
@@ -73,11 +79,15 @@ const job = z.object({
     checks: z.enum(['running', 'passed', 'failed', 'none', 'unknown']), merge: z.enum(['ready', 'blocked', 'unknown']), openedAt: time.optional(), headAt: time.optional(), incomplete: z.boolean().optional()
   }).optional(),
   mergeRequest: z.object({ head: z.string(), base: z.string(), summary: z.string(), at: time, asOf: z.string().optional(), cardId: z.string().optional() }).optional(), mayMerge: z.boolean().optional(),
-  halted: z.boolean().optional(), attention: z.object({ kind: z.enum(['limit', 'start', 'merge', 'cleanup']), text: z.string(), at: time }).optional(),
+  background: z.record(z.string(), z.array(z.object({ id: z.string(), label: z.string() }))).optional(), cutOff: z.record(z.string(), z.array(z.string())).optional(),
+  paused: z.object({ at: time, sessions: z.array(z.string()), off: z.boolean().optional() }).optional(),
+  halted: z.boolean().optional(), stopped: z.boolean().optional(), stalls: z.array(z.object({ key: z.string(), at: time })).optional(), attention: z.object({ kind: z.enum(['limit', 'start', 'merge', 'cleanup', 'closed']), text: z.string(), at: time }).optional(),
   autoTurns: z.number(), checkFailures: z.number(), sentBack: z.number(), seenTurns: z.record(z.string(), z.string()),
   reported: z.array(z.string()).optional(), seenReview: z.object({ comments: z.array(z.string()), decision: z.string().optional() }).optional(),
   ended: z.object({ outcome: z.enum(['landed', 'finished', 'dropped']), summary: z.string(), at: time }).optional(),
-  cleanup: z.object({ state: z.enum(['pending', 'blocked', 'done']), reason: z.string().optional(), at: time }).optional(),
+  // A reason that this version does not know reads as none, and the sentence saved with it still says what it was.
+  cleanup: z.object({ state: z.enum(['pending', 'blocked', 'done']), why: z.enum(BOT_HELD).optional().catch(undefined), calm: z.boolean().optional(), reason: z.string().optional(), at: time }).optional(),
+  keep: z.boolean().optional(), kept: z.boolean().optional(), discard: z.boolean().optional(), agreed: z.array(z.string()).optional(),
   mergedBy: z.enum(['you', 'bot']).optional()
 });
 const stateSchema = z.object({
@@ -90,11 +100,14 @@ const stateSchema = z.object({
     id: z.string(), jobId: z.string().optional(), root: z.string(), ref: z.string(), sha: z.string(), branch: z.string(), uncommitted: z.boolean(), landed: z.boolean().optional(), label: z.string(), at: time, expiresAt: time
   })),
   events: z.array(z.object({
-    id: z.string(), botId: z.string(), jobId: z.string().optional(), key: z.string(), title: z.string(), text: z.string(), quiet: z.boolean().optional(), given: z.object({ item: z.string(), after: z.string().optional() }).optional(), at: time
+    id: z.string(), botId: z.string(), jobId: z.string().optional(), key: z.string(), title: z.string(), text: z.string(), quiet: z.boolean().optional(), owed: z.boolean().optional(), given: z.object({ item: z.string(), after: z.string().optional() }).optional(), at: time
   })),
   checkIns: z.record(z.string(), z.object({ at: time, seen: z.array(z.string()) })),
   schedules: z.array(z.string()),
-  unread: z.array(z.object({ botId: z.string(), jobId: z.string().optional(), item: z.string(), text: z.string() })).default([])
+  unread: z.array(z.object({ botId: z.string(), jobId: z.string().optional(), item: z.string(), text: z.string() })).default([]),
+  pauses: z.array(z.object({
+    account: z.string(), model: z.string().optional(), since: time, at: time, resetsAt: time.optional(), nextAt: time.optional(), tries: z.number().int().nonnegative(), credits: z.boolean().optional()
+  })).default([])
 });
 
 /** What is kept from a v0.4 preview profile: who the bot is and what it was told to remember. */
@@ -106,7 +119,7 @@ const previewSchema = z.object({
   }))
 });
 
-export const emptyState = (): BotState => ({ version: 2, bots: [], jobs: [], suggestions: [], restore: [], events: [], checkIns: {}, schedules: [], unread: [] });
+export const emptyState = (): BotState => ({ version: 2, bots: [], jobs: [], suggestions: [], restore: [], events: [], checkIns: {}, schedules: [], unread: [], pauses: [] });
 
 /** `desktop-dev-k3f9ab`: readable in a folder name or a log, and never reused. */
 export function newBotId(name: string, taken: readonly Bot[]): string {
@@ -158,6 +171,9 @@ export class BotStore {
       const raw: unknown = JSON.parse(await fs.readFile(this.file, 'utf8'));
       const current = stateSchema.safeParse(raw);
       const state = current.success ? current.data : fromPreview(raw);
+      // Earlier versions forgot a stop once it was on file. Nobody is to be told that such a job stands still.
+      if (state) for (const entry of state.jobs) if (entry.halted) entry.stopped ??= true;
+      if (state) for (const entry of state.jobs) explainOld(entry);
       if (state) this.state = state;
       else this.problem = 'Your saved bots are in a format this version cannot read. They have not been changed.';
     } catch (error) {

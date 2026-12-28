@@ -3,7 +3,7 @@ import type { VocsAccountSignInRequest, VocsAccountState, VocsHubConnectionReque
 import type { ControlGrantInput, ControlOwnerState } from './control';
 import type { LocalControlOwnerState } from './local-control';
 import type { HousekeepInventory, HousekeepOutcome, HousekeepPreview } from './housekeep';
-import type { Bot, BotProfile, BotsSnapshot, LeftoverResult, LeftoverScan } from './bots';
+import type { Bot, BotJobWork, BotProfile, BotsSnapshot, LeftoverResult, LeftoverScan } from './bots';
 import type { SharedSkillDocument, SharedSkillInfo } from './shared-skills';
 import type { SkillPackStatus } from './skill-pack';
 import type { PullRequestRefreshStatus } from './analytics/pull-requests';
@@ -82,6 +82,7 @@ import type { ClaudeAgentFileInfo } from './claude-agent-files';
 import type { ShellKind, ShellOption, TerminalInfo } from './terminal';
 import type { DictationLocalStatus, DictationResult, LocalModelId } from './dictation';
 import type { WorkspaceImage } from './image-files';
+import type { CloseChoice, CloseState } from './closing';
 import type { ProcessEndResult, ProcessList, ProcessSummary, ProcessTarget } from './processes';
 
 /** Paths are session/workspace-relative, with forward slashes. Incomplete scans cannot pick a file. */
@@ -153,6 +154,11 @@ export interface IpcContract {
   'desktop:setFocus': [{ sessionId: string | null }, void];
   /** The sessions in the panes on screen; local-only, so main can tell whether a finished turn was seen. */
   'desktop:setVisible': [{ sessionIds: string[] }, void];
+  /** The question before closing on running work, or that the app waits for it to end. Desktop owner only. */
+  'closing:state': [void, CloseState | null];
+  /** The window shows question `id`. */
+  'closing:shown': [{ id: number }, void];
+  'closing:answer': [{ id: number; choice: CloseChoice }, void];
   /** The session the desktop is on, and whether its window is foregrounded. */
   'desktop:focus': [void, DesktopFocus];
 
@@ -253,8 +259,12 @@ export interface IpcContract {
   'bots:remove': [{ id: string }, void];
   /** Without `memoryId` it adds; empty text removes. */
   'bots:memory': [{ id: string; memoryId?: string; text: string }, void];
-  /** `clean` retries a cleanup that was held up; `start` stops waiting and tries again. */
-  'bots:job': [{ id: string; action: 'stop' | 'drop' | 'clean' | 'start' | 'merge' | 'ask' }, { message: string }];
+  /** `clean` retries a cleanup that was held up; `keep` leaves what an ended job still holds for good, and `remove` takes it away behind a restore point; `start` stops waiting and tries again; `continue` and `hold` are about a usage limit. */
+  'bots:job': [{ id: string; action: 'stop' | 'drop' | 'clean' | 'start' | 'merge' | 'ask' | 'continue' | 'hold' | 'keep' | 'remove'; agreed?: string[] }, { message: string }];
+  /** What an ended job still holds right now. */
+  'bots:jobWork': [{ id: string }, BotJobWork];
+  /** The same two for the bot itself, whose jobs are decided on one by one. */
+  'bots:limit': [{ id: string; action: 'continue' | 'hold' }, { message: string }];
   'bots:suggestion': [{ id: string; answer: 'started' | 'later' | 'never' }, void];
   /** Brings a cleaned-up branch back and names it. */
   'bots:restore': [{ id: string }, { branch: string }];
@@ -614,6 +624,7 @@ export const PUSH_CHANNELS = {
   desktopFocus: 'push:desktopFocus',
   updateState: 'push:updateState',
   processSummary: 'push:processSummary',
+  closing: 'push:closing',
   dictationStatus: 'push:dictationStatus',
   projectMemoryChanged: 'push:projectMemoryChanged',
   modelCatalogChanged: 'push:modelCatalogChanged',
@@ -648,6 +659,7 @@ export type PushPayloads = {
   'push:updateState': UpdateState;
   /** Tracked process counts for the Processes tab badge, sent with every background sample. */
   'push:processSummary': ProcessSummary;
+  'push:closing': CloseState | null;
   /** Local dictation engine: download progress and server state. Desktop only. */
   'push:dictationStatus': DictationLocalStatus;
   /** Desktop-only invalidation after a passive capture; carries no memory content. */

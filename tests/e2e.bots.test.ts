@@ -1,13 +1,14 @@
 /**
  * Bots in the real app. Real Claude Code processes answer from a scripted model, their work goes to
  * a real worktree and a bare remote, and a stand-in for the GitHub CLI serves the pull requests.
- * Set VOCS_CODE_E2E_BOTS_HARNESS=pi to run the first journey on an installed Pi instead.
+ * Set VOCS_CODE_E2E_BOTS_HARNESS=pi to run routine deletion, the first job journey and the usage limit on an installed Pi instead.
  * Requires `npm run build` first; gated by VOCS_CODE_E2E_UI=1.
  */
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { Page } from 'playwright-core';
 import { afterEach, describe, expect, it } from 'vitest';
+import { BOT_STORE_FILENAME } from '../src/main/bots/private-files';
 import type { BotJob } from '../src/shared/bots';
 import { git, launchBotsApp, there, type BotsApp, type BotsAppOptions } from './support/bots-app';
 import type { ModelAnswer, ModelTurn } from './support/scripted-model';
@@ -42,9 +43,9 @@ const fix = (turn: ModelTurn, file: string, text: string, title: string): ModelA
   : { text: `Done: ${title}. ${/https:\/\/github\.com\/\S+/.exec(turn.results.join(' '))?.[0] ?? 'No pull request.'}` };
 
 /** Writing a file and running a command, which a conversation may not do, and reading one, which it may. By both harnesses' names. */
-const trespass = (project: string) => {
+const trespass = (project: string, harness: 'claude' | 'pi') => {
   const [file, source] = [path.join(project, 'trespass.txt'), path.join(project, 'sidebar.ts')];
-  return pi ? [{ tool: 'write', args: { path: file, content: 'x' } }, { tool: 'bash', args: { command: `echo x > '${file}'` } }, { tool: 'read', args: { path: source } }]
+  return harness === 'pi' ? [{ tool: 'write', args: { path: file, content: 'x' } }, { tool: 'bash', args: { command: `echo x > '${file}'` } }, { tool: 'read', args: { path: source } }]
     : [{ tool: 'Write', args: { file_path: file, content: 'x' } }, { tool: 'Bash', args: { command: `echo x > '${file}'`, description: 'Write a file' } }, { tool: 'Read', args: { file_path: source } }];
 };
 
@@ -67,6 +68,37 @@ async function makeBot(win: Page, name: string, role = ''): Promise<void> {
 }
 
 describe.runIf(enabled)('electron e2e: bots', () => {
+  it('updates the bot’s Routines panel after exact-id deletion', async () => {
+    const { win } = await open({
+      files: { 'notes.txt': 'Review' },
+      ...(pi ? { harness: 'pi' as const } : {}),
+      answer: (turn) => {
+        if (!isBot(turn)) return { text: 'Review' };
+        if (turn.prompt.includes('Delete Review')) {
+          if (!turn.step) return { calls: [{ tool: 'list_routines', args: {} }] };
+          if (turn.step === 1) {
+            const id = /r_[a-f0-9]{16}/.exec(turn.results.join(' '))?.[0];
+            return { calls: [{ tool: 'delete_routine', args: { id } }] };
+          }
+          return { text: 'Finished deletion.' };
+        }
+        return turn.step ? { text: 'Review scheduled.' } : { calls: [{ tool: 'schedule', args: { name: 'Review', every: '15m', task: 'Check notes.' } }] };
+      }
+    });
+    await tab(win, 'Bots').click();
+    await makeBot(win, 'Reviewer');
+    await say(win, 'Schedule Review every 15 minutes');
+    await win.getByText('Review scheduled.', { exact: true }).waitFor(soon);
+    const tabButton = win.getByRole('button', { name: 'Routines', exact: true });
+    await tabButton.click();
+    const list = win.getByRole('list', { name: 'Session Routines' });
+    await list.getByText('Review', { exact: true }).waitFor();
+    await say(win, 'Delete Review');
+    await win.getByText('Finished deletion.', { exact: true }).waitFor(soon);
+    await tabButton.waitFor({ state: 'detached' });
+    await list.waitFor({ state: 'detached' });
+  }, 120_000);
+
   it('B-01 to B-03, B-05, B-07, B-11, B-14: takes a request from the chat to a merged pull request and cleans up after itself', async () => {
     let release: () => void = () => undefined;
     const held = new Promise<void>((resolve) => { release = resolve; });
@@ -88,7 +120,7 @@ describe.runIf(enabled)('electron e2e: bots', () => {
         }
         if (turn.prompt.includes('The sidebar flickers')) {
           // First it tries to do the work itself, which its conversation must not let it.
-          if (turn.step === 0) return { calls: trespass(world!.project) };
+          if (turn.step === 0) return { calls: trespass(world!.project, pi ? 'pi' : 'claude') };
           return turn.step === 1 ? { calls: [{ tool: 'start_job', args: { project: 'desktop', title: 'Stop the sidebar flicker', brief: 'Find out why the sidebar flickers when the window gets focus, fix it and open a pull request.', effort: 'high' } }] }
             : { text: 'On it. I’ll come back when there’s something to look at.' };
         }
@@ -130,6 +162,13 @@ describe.runIf(enabled)('electron e2e: bots', () => {
     const [line, composer] = [await strip.boundingBox(), await win.locator('.composer').boundingBox()];
     expect(line!.y + line!.height, 'in view, not scrolled under the composer').toBeLessThanOrEqual(composer!.y);
     await shot('working');
+    // You asked for more than the bot's own level, so the card names both.
+    await card.getByText('high (bot: medium)', { exact: true }).waitFor();
+    for (const theme of ['light', 'dark'] as const) {
+      await world!.invoke('settings:update', { theme });
+      await win.locator(`html[data-theme="${theme}"]`).waitFor();
+      await shot(`effort-${theme}`);
+    }
     await strip.getByText('desktop · Started just now').waitFor();
     expect(await strip.getByRole('button').allTextContents()).toEqual(await card.getByRole('button').allTextContents());
     await strip.getByRole('button', { name: 'Open session' }).focus();
@@ -254,6 +293,7 @@ describe.runIf(enabled)('electron e2e: bots', () => {
     const panel = win.getByTestId('bot-jobs');
     const third = panel.getByRole('article', { name: `Job: ${ideas.third!.title}` });
     await third.getByText('merges when its checks pass').waitFor(soon);
+    await third.getByText('medium', { exact: true }).waitFor();
     await shot('waiting');
     await third.getByRole('button', { name: 'Ask me first' }).click();
     await third.getByText('asks you when its checks pass').waitFor(soon);
@@ -359,7 +399,7 @@ describe.runIf(enabled)('electron e2e: bots', () => {
       answer: async (turn) => {
         if (!isBot(turn)) return { text: 'Title' };
         if (turn.prompt.endsWith('Does it redraw on focus?')) {
-          if (turn.step === 0) return { text: 'I’ll check the sidebar.', calls: trespass(world!.project).slice(2) };
+          if (turn.step === 0) return { text: 'I’ll check the sidebar.', calls: trespass(world!.project, 'claude').slice(2) };
           await held;
           return { text: 'Yes, every time the window gets focus.' };
         }
@@ -442,6 +482,165 @@ describe.runIf(enabled)('electron e2e: bots', () => {
     gates.job();
   }, 120_000);
 
+  it('B-33: says on the card, above the composer and in the sidebar that a job’s command runs on in the background', async () => {
+    const title = 'Draw the picture sheets';
+    const { win, shot } = await open({
+      settings: { uiMode: 'standard', theme: 'light', sidebarView: 'bots', windowBounds: { width: 1280, height: 820 } },
+      answer: (turn) => {
+        if (!isBot(turn)) {
+          if (!turn.prompt.includes('Draw all of them')) return { text: 'Title' };
+          return turn.step ? { text: 'The drawing is under way.' } : { calls: [{ tool: 'Bash', args: { description: 'Draw 80 picture sheets', command: `node -e "setTimeout(process.exit, 300000); setInterval(() => { const end = Date.now() + 300; while (Date.now() < end); }, 3000)"`, run_in_background: true } }] };
+        }
+        if (!turn.prompt.endsWith('Draw them')) return { text: 'OK.' };
+        return turn.step ? { text: 'It is drawing.' } : { calls: [{ tool: 'start_job', args: { project: 'desktop', title, brief: 'Draw all of them.' } }] };
+      }
+    });
+    await tab(win, 'Bots').click();
+    await makeBot(win, 'Ada');
+    await say(win, 'Draw them');
+    const places = [win.locator('.transcript').getByTestId('bot-job'), win.getByTestId('ongoing-job'), win.getByTestId('bot-job-row')];
+    for (const place of places) await place.and(win.locator('[data-status="background"]')).waitFor(soon);
+    const [card, strip, row] = places as [typeof places[0], typeof places[0], typeof places[0]];
+    // It says nothing, but it uses the processor, and that is activity.
+    const activeAt = async () => (await jobs())[0]?.live?.activeAt ?? 0;
+    const quiet = await activeAt();
+    await expect.poll(activeAt, { timeout: 90_000, interval: 1000 }).toBeGreaterThan(quiet + 15_000);
+    // The next minute draws itself: nothing in the app changes meanwhile.
+    for (const place of places) await place.getByText(/^In background · [12]m$/).waitFor({ timeout: 80_000 });
+    const detail = /Working in the background · [12]m · Draw 80 picture sheets.* · last activity (?:just now|\dm ago)/;
+    expect(await card.textContent()).toMatch(detail);
+    expect(await strip.textContent()).toMatch(detail);
+    expect(await row.getAttribute('title')).toMatch(detail);
+    for (const theme of ['light', 'dark'] as const) {
+      await world!.invoke('settings:update', { theme });
+      await win.locator('.composer-box').hover();
+      await shot(`background-${theme}`);
+    }
+    await strip.getByRole('button', { name: 'Stop', exact: true }).click();
+    for (const place of places) await place.getByText('Waits for you', { exact: true }).waitFor(soon);
+    expect(await strip.textContent()).toContain('Stopped. Write to the bot to carry on.');
+    await shot('background-stopped');
+  }, 240_000);
+
+  it('B-37: waits out a usage limit across a restart, then the job goes on where it was and the bot hears once', async () => {
+    let limited = false;
+    const reset = new Date(Date.now() + 2 * 3_600_000).toLocaleTimeString('en-US', { timeZone: 'Asia/Singapore', hour: 'numeric', minute: '2-digit' }).replace(/\s/g, '').toLowerCase();
+    const refuse = () => { throw new Error(pi ? 'You have hit your ChatGPT usage limit (plus plan). Try again in ~120 min.' : `You've hit your 5-hour limit · resets ${reset} (Asia/Singapore) · out of usage credits`); };
+    const shell = pi ? 'bash' : 'Bash';
+    const { win, shot } = await open({
+      files: { 'sidebar.ts': 'export const redrawOnFocus = true;\n' },
+      ...(pi ? { harness: 'pi' as const } : {}),
+      settings: { uiMode: 'standard', theme: 'light', sidebarView: 'bots', windowBounds: { width: 1280, height: 820 } },
+      answer: async (turn) => {
+        if (!isBot(turn)) {
+          if (!turn.tools.includes(shell)) return { text: 'Title' };
+          // Claude Code puts what it is told after a refusal into the same message as the last result.
+          const carriesOn = 'usage limit was reached';
+          if (JSON.stringify(turn.body.messages).includes(carriesOn)) return ![turn.step ? '' : turn.prompt, ...turn.results].join(' ').includes(carriesOn) ? { text: 'It was committed already, so I only checked it. All done.' } : { calls: [{ tool: shell, args: { description: 'See what is done', command: 'git log --oneline -1' } }] };
+          if (!turn.step) return { text: 'Found it.', calls: [{ tool: shell, args: { description: 'Fix it', command: "printf 'export const redrawOnFocus = false;\\n' > sidebar.ts && git commit -qam 'Stop the redraw'" } }] };
+          limited = true;
+          return refuse();
+        }
+        if (limited) return refuse();
+        if (turn.prompt.endsWith('Fix the flicker')) return turn.step ? { text: 'On it.' } : { calls: [{ tool: 'start_job', args: { project: 'desktop', title: 'Stop the sidebar flicker', brief: 'Find out why it flickers.' } }] };
+        return { text: 'The flicker is fixed. Sorry for the wait.' };
+      }
+    });
+    await makeBot(win, 'Ada');
+    await say(win, 'Fix the flicker');
+    await win.getByTestId('ongoing-job').and(win.locator('[data-status="paused"]')).waitFor(soon);
+    await say(win, 'How is it going?');
+    await win.getByTestId('bot-paused').waitFor(soon);
+    await win.getByTestId('bot-limit').waitFor(soon);
+    const text = /Paused: usage limit · continues at \d/;
+    for (const place of ['bot-limit', 'ongoing-job', 'bot-job']) expect(await win.getByTestId(place).first().textContent(), place).toMatch(text);
+    expect(await win.getByTestId('bot-row').textContent()).toMatch(/Paused until \d/);
+    expect(await win.getByTestId('bot-paused').count(), 'said once, and not as a problem').toBe(1);
+    expect(await win.getByTestId('bot-problem').count()).toBe(0);
+    expect(await win.getByTestId('bot-row').getAttribute('data-status')).toBe('idle');
+    await shot('limit-light');
+    await world!.invoke('settings:update', { theme: 'dark' });
+    await win.locator('html[data-theme="dark"]').waitFor();
+    await shot('limit-dark');
+    const [before] = await jobs();
+    const asked = world!.model.turns.length;
+
+    // The reset passes while the app is closed.
+    await world!.app.close();
+    limited = false;
+    const file = path.join(world!.dir, 'data', BOT_STORE_FILENAME);
+    const saved = JSON.parse(await fs.readFile(file, 'utf8')) as { pauses: { resetsAt: number; nextAt: number }[] };
+    expect(saved.pauses).toHaveLength(1);
+    expect(world!.model.turns.length, 'nothing was tried in between').toBe(asked);
+    for (const pause of saved.pauses) { pause.resetsAt = Date.now() - 120_000; pause.nextAt = Date.now() - 60_000; }
+    await fs.writeFile(file, JSON.stringify(saved));
+    await world!.relaunch({ closed: true });
+    // Its turn comes some seconds after the job's.
+    await expect.poll(async () => (await jobs())[0]?.paused, soon).toBeUndefined();
+    await world!.win.getByText('The flicker is fixed. Sorry for the wait.').waitFor({ timeout: 90_000 });
+    const [after] = await jobs();
+    expect(after).toMatchObject({ sessionIds: before!.sessionIds, worktree: before!.worktree, autoTurns: 0, checkFailures: 0 });
+    expect(git(after!.worktree!.path, 'log', '--oneline', 'main..HEAD').split('\n'), 'nothing was done twice').toHaveLength(1);
+    const told = world!.model.turns.slice(asked).filter(isBot);
+    expect(new Set(told.map((turn) => turn.prompt)).size).toBe(1);
+    const update = told[0]!.prompt.slice(told[0]!.prompt.indexOf('Updates from Vocs Code'));
+    for (const news of ['How is it going?', 'I only checked it. All done.']) expect(update.split(news), news).toHaveLength(2);
+    await world!.win.getByTestId('bot-limit').waitFor({ state: 'detached' });
+    await world!.win.screenshot({ path: path.join(shots, 'bots-limit-over.png') });
+  }, 240_000);
+
+  it('B-35, B-37: a paused job whose command runs on says both, is never called stuck, and goes on after the reset', async () => {
+    const title = 'Draw the picture sheets';
+    const reset = new Date(Date.now() + 2 * 3_600_000).toLocaleTimeString('en-US', { timeZone: 'Asia/Singapore', hour: 'numeric', minute: '2-digit' }).replace(/\s/g, '').toLowerCase();
+    let limited = false;
+    const { win, shot } = await open({
+      settings: { uiMode: 'standard', theme: 'light', sidebarView: 'bots', windowBounds: { width: 1280, height: 820 } },
+      answer: async (turn) => {
+        if (!isBot(turn)) {
+          if (!turn.tools.includes('Bash')) return { text: 'Title' };
+          if (JSON.stringify(turn.body.messages).includes('usage limit was reached')) return { text: 'All sheets are drawn.' };
+          if (!turn.step) return { text: 'Starting.', calls: [{ tool: 'Bash', args: { description: 'Draw 80 picture sheets', command: 'node -e "setTimeout(process.exit, 3600000)"', run_in_background: true } }] };
+          limited = true;
+          throw new Error(`You've hit your 5-hour limit · resets ${reset} (Asia/Singapore) · out of usage credits`);
+        }
+        if (!turn.prompt.endsWith('Draw them')) return { text: 'They are drawn.' };
+        return turn.step ? { text: 'It is drawing.' } : { calls: [{ tool: 'start_job', args: { project: 'desktop', title, brief: 'Draw all of them.' } }] };
+      }
+    });
+    /** The clock of the whole app, not only of the bots. */
+    const forward = async (ms: number) => {
+      await world!.app.evaluate((_electron, by) => { const now = Date.now.bind(Date); Date.now = () => now() + by; }, ms);
+      await win.evaluate((by) => { const now = Date.now.bind(Date); Date.now = () => now() + by; }, ms);
+    };
+    await makeBot(win, 'Ada');
+    await say(win, 'Draw them');
+    const places = [win.locator('.transcript').getByTestId('bot-job'), win.getByTestId('ongoing-job'), win.getByTestId('bot-job-row')];
+    await expect.poll(() => limited, soon).toBe(true);
+    const both = /Paused: usage limit · continues at \d.* · Working in the background.* · Draw 80 picture sheets/;
+    // While its command is young its agent may still wait for that. It says what runs, and that it is paused.
+    for (const place of places) await place.and(win.locator('[data-status="background"]')).waitFor(soon);
+    for (const place of places.slice(0, 2)) await expect.poll(() => place.textContent(), soon).toMatch(both);
+    await forward(4 * 60_000);
+    for (const place of places) await place.and(win.locator('[data-status="paused"]')).waitFor({ timeout: 80_000 });
+    for (const place of places.slice(0, 2)) expect(await place.textContent()).toMatch(both);
+    expect(await places[2]!.getAttribute('title')).toMatch(both);
+    for (const theme of ['light', 'dark'] as const) {
+      await world!.invoke('settings:update', { theme });
+      await win.locator('.composer-box').hover();
+      await shot(`limit-background-${theme}`);
+    }
+    const [before] = await jobs();
+    expect(before).toMatchObject({ paused: { sessions: before!.sessionIds } });
+    expect(before!.live?.stuck).toBeUndefined();
+    await forward(2 * 3_600_000);
+    await expect.poll(async () => (await jobs())[0]?.paused, { timeout: 90_000 }).toBeUndefined();
+    await win.getByText('They are drawn.').waitFor({ timeout: 90_000 });
+    const [after] = await jobs();
+    expect(after).toMatchObject({ sessionIds: before!.sessionIds, worktree: before!.worktree, autoTurns: 0 });
+    expect(await win.getByText(/stuck/i).count()).toBe(0);
+    expect(world!.model.turns.filter((turn) => isBot(turn) && turn.prompt.includes('The app noticed this by itself'))).toEqual([]);
+  }, 300_000);
+
   it('B-29: shows every bot’s jobs under it, opens them, and remembers what is folded', async () => {
     let release: () => void = () => undefined;
     const held = new Promise<void>((resolve) => { release = resolve; });
@@ -489,7 +688,7 @@ describe.runIf(enabled)('electron e2e: bots', () => {
 
     await send(desktop, `Start: ${flicker} | ${risky}`);
     await says(flicker, 'Ready to merge');
-    await says(risky, 'With the bot');
+    await says(risky, 'Waits for you');
     await world!.invoke('bots:job', { id: (await called(risky))!.id, action: 'drop' });
     await row(risky).waitFor({ state: 'detached', timeout: soon.timeout });
     await world!.setGithub((state) => { state.checking = true; });
@@ -606,6 +805,66 @@ describe.runIf(enabled)('electron e2e: bots', () => {
     }
   }, 240_000);
 
+  it('B-40 to B-42: keeps finished work calmly, asks about forgotten files, and removes what it kept with a restore point', async () => {
+    const work: Record<string, string> = {
+      Combine: 'for i in 1 2 3; do echo $i > part$i.txt; git add -A; git commit -qm "Part $i"; done',
+      Tune: 'echo draft > waves.md && echo draft > towers.md'
+    };
+    const about = (turn: ModelTurn) => turn.prompt.includes('Tune') ? 'Tune' : 'Combine';
+    const { win, shot } = await open({
+      answer: (turn) => {
+        if (!isBot(turn)) return turn.step ? { text: 'The build runs. I left it here to try out.' } : { text: 'On it.', calls: [{ tool: 'Bash', args: { description: 'Work', command: work[about(turn)] } }] };
+        if (told(turn, 'finished a turn') && !turn.step) return { calls: [{ tool: 'finish_job', args: { job: jobIn(turn.prompt), outcome: 'done', summary: 'It is ready.' } }] };
+        if (turn.prompt.includes('Updates from Vocs Code')) return { text: `${about(turn)} is ready.` };
+        return turn.step ? { text: 'Started.' } : { calls: [{ tool: 'start_job', args: { project: path.basename(world!.project), title: `${about(turn)} it`, brief: `${about(turn)} it.` } }] };
+      }
+    });
+    await tab(win, 'Bots').click();
+    await makeBot(win, 'Game Dev');
+    const named = async (title: string) => (await jobs()).find((job) => job.title === title);
+    const row = win.getByTestId('bot-row').first();
+
+    // What happened on 28 December: a build that was left to play with looked like a problem.
+    await say(win, 'Combine the ready work');
+    await expect.poll(async () => (await named('Combine it'))?.cleanup, soon).toMatchObject({ state: 'blocked', why: 'commits', calm: true });
+    const ended = win.getByRole('region', { name: 'Ended' }).getByRole('article');
+    await ended.getByText('Not merged: 3 commits are kept in its folder and branch.').waitFor();
+    expect(await ended.getByRole('button').allTextContents()).toEqual(['Open session', 'Remove kept work']);
+    await win.getByText('Combine is ready.').first().waitFor();
+    expect(await win.getByText('Needs you').count()).toBe(0);
+    expect(await win.locator('.segment-dot').count()).toBe(0);
+    expect(await win.getByTestId('ongoing-job').count()).toBe(0);
+    await shot('work-kept');
+
+    await say(win, 'Tune the balance');
+    await expect.poll(async () => (await named('Tune it'))?.cleanup, soon).toMatchObject({ state: 'blocked', why: 'files' });
+    const asks = win.getByRole('region', { name: 'Needs you' }).getByRole('article');
+    await asks.getByText('2 files were never committed: towers.md, waves.md. Choose whether to keep or remove them.').waitFor();
+    await expect.poll(() => row.getAttribute('data-status')).toBe('awaiting');
+    expect(await win.locator('.segment-dot').getAttribute('title')).toBe('1 waiting for you');
+    await asks.getByRole('button', { name: 'Keep work' }).click();
+    await expect.poll(() => win.getByText('Needs you').count()).toBe(0);
+    expect(await win.locator('.segment-dot').count()).toBe(0);
+    expect(worktrees()).toBe(3);
+
+    const { worktree } = (await named('Combine it'))!;
+    const card = ended.filter({ hasText: 'Combine it' });
+    await card.getByRole('button', { name: 'Remove kept work' }).click();
+    const says = win.getByTestId('bot-removes');
+    await says.waitFor();
+    const lines = await says.locator('li').allTextContents();
+    expect(lines).toHaveLength(3);
+    expect(lines.slice(1)).toEqual([`the branch ${worktree!.branch}`, '3 commits that are not merged']);
+    expect(await says.textContent()).toContain('for 30 days');
+    await win.getByRole('button', { name: 'Remove work', exact: true }).last().click();
+    await expect.poll(async () => (await named('Combine it'))?.cleanup?.state, soon).toBe('done');
+    expect(await there(worktree!.path)).toBe(false);
+    expect(git(world!.project, 'branch', '--list', worktree!.branch)).toBe('');
+    await card.getByRole('button', { name: 'Restore' }).click();
+    await expect.poll(() => git(world!.project, 'branch', '--list', worktree!.branch), soon).toContain(worktree!.branch);
+    expect(git(world!.project, 'show', `${worktree!.branch}:part3.txt`)).toBe('3');
+  }, 180_000);
+
   it('B-23: shows what old worktrees still hold, and removes only what you tick', async () => {
     const { win, shot } = await open({ answer: () => ({ text: 'OK.' }), settings: { uiMode: 'standard' } });
     const old = path.join(world!.project, '.vocs-code', 'worktrees');
@@ -645,5 +904,56 @@ describe.runIf(enabled)('electron e2e: bots', () => {
     await win.locator('.sidebar').hover();
     await win.getByTestId('bot-row').locator('.bot-avatar').waitFor();
     await shot('zen');
+  }, 120_000);
+
+  it('B-14, B-17: cleans up worktrees with an Electron in them, one it had looked through and one it was deleting when it closed', async () => {
+    const { win } = await open({ answer: () => ({ text: 'OK.' }) });
+    const { dir, project } = world!;
+    await tab(win, 'Bots').click();
+    await makeBot(win, 'Tidy');
+    const resources = path.join('node_modules', 'electron', 'dist', 'resources');
+    const archive = path.join(resources, 'default_app.asar');
+    const electron = path.join(__dirname, '..', archive);
+    const trees = path.join(project, '.vocs-code', 'worktrees');
+    const make = async (name: string): Promise<string> => {
+      const place = path.join(trees, name);
+      git(project, 'worktree', 'add', '-q', '-b', `vocscode/${name}`, place);
+      await fs.mkdir(path.join(place, resources), { recursive: true });
+      await fs.copyFile(electron, path.join(place, archive));
+      return place;
+    };
+    const [whole, cut] = [await make('whole'), await make('cut')];
+    // What was left on the user's PC: moved aside, checked, and all but this one file deleted.
+    const holding = path.join(trees, '.vocs-removing-CHMd4G');
+    const staged = path.join(holding, 'cut');
+    await fs.mkdir(holding);
+    git(project, 'worktree', 'move', cut, staged);
+    await fs.writeFile(path.join(holding, '.vocs-checked'), '');
+    for (const name of await fs.readdir(staged)) if (name !== 'node_modules') await fs.rm(path.join(staged, name));
+
+    const file = path.join(dir, 'data', 'bots.json');
+    const saved = JSON.parse(await fs.readFile(file, 'utf8')) as { bots: { id: string }[]; jobs: object[] };
+    const job = (id: string, name: string, place: string, cleanup: object) => ({
+      id, botId: saved.bots[0]!.id, title: name, brief: name, projectRoot: project, createdAt: 1, updatedAt: 1, sessionIds: [], extras: [], autoTurns: 0, checkFailures: 0, sentBack: 0, seenTurns: {},
+      worktree: { path: path.join(trees, name), branch: `vocscode/${name}`, base: git(project, 'rev-parse', 'main') }, ended: { outcome: 'finished', summary: 'Done.', at: 1 }, cleanup: { at: 1, ...cleanup }, ...(place === cut ? { moved: [staged] } : {})
+    });
+    saved.jobs = [job('job_aaaaaa', 'whole', whole, { state: 'blocked', why: 'locked', reason: 'Not yet.' }), job('job_bbbbbb', 'cut', cut, { state: 'pending' })];
+    await fs.writeFile(file, JSON.stringify(saved));
+
+    await world!.relaunch();
+    await expect.poll(async () => (await jobs()).find(({ id }) => id === 'job_bbbbbb')?.cleanup, { timeout: 20_000 }).toMatchObject({ state: 'done' });
+    expect(await there(holding)).toBe(false);
+
+    // Looking through a folder must not leave its files open: Windows would let nobody move or delete it any more.
+    const session = await world!.invoke('sessions:create', { title: 'A look', config: { harness: 'claude', projectRoot: project, permissionMode: 'ask' }, checkoutBranch: 'vocscode/whole' });
+    const { size } = await fs.stat(electron);
+    expect(await world!.invoke('fs:list', { sessionId: session.id, relPath: resources })).toMatchObject([{ name: 'default_app.asar', isDir: false, size }]);
+    expect(await world!.invoke('fs:resolve', { sessionId: session.id, path: archive.replaceAll('\\', '/') })).toMatchObject({ status: 'resolved', kind: 'file' });
+    await world!.invoke('sessions:archive', { id: session.id, archived: true });
+    await world!.invoke('bots:job', { id: 'job_aaaaaa', action: 'clean' });
+    expect((await jobs()).find(({ id }) => id === 'job_aaaaaa')?.cleanup).toMatchObject({ state: 'done' });
+    expect(await fs.readdir(trees)).toEqual([]);
+    expect(worktrees()).toBe(1);
+    expect(git(project, 'branch', '--format=%(refname:short)')).toBe('main');
   }, 120_000);
 });

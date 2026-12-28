@@ -28,7 +28,7 @@ import { MergeRequestCard } from '../src/renderer/src/components/transcript/Merg
 import { ConfirmHost } from '../src/renderer/src/components/ui';
 import { GitPanelCache } from '../src/renderer/src/git-panel-cache';
 import { useStore } from '../src/renderer/src/store';
-import { connectBots, editBot, openJobPullRequest, reviewLeftovers, summarize, useBots } from '../src/renderer/src/store/bots';
+import { connectBots, editBot, endedJobs, openJobPullRequest, reviewLeftovers, summarize, useBots } from '../src/renderer/src/store/bots';
 
 const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, costUsd: 0, turns: 0 };
 const session = (id: string, over: Partial<SessionMeta> = {}): SessionMeta => ({
@@ -43,6 +43,8 @@ const job = (over: Partial<BotJob> = {}): BotJob => ({
   id: 'job_aaaaaa', botId: 'dev', title: 'Stop the flicker', brief: 'x', projectRoot: 'C:/work/app', createdAt: Date.now() - 180_000, updatedAt: 1, sessionIds: ['s_job'], extras: [],
   autoTurns: 0, checkFailures: 0, sentBack: 0, seenTurns: {}, ...over
 });
+/** It ended with commits that were never merged, which nobody has to do anything about. */
+const kept = (over: Partial<BotJob> = {}): BotJob => job({ ended: { outcome: 'finished', summary: 'x', at: 1 }, cleanup: { state: 'blocked', why: 'commits', calm: true, reason: 'Not merged: 11 commits are kept in its folder and branch.', at: 1 }, ...over });
 const chat = session('s_chat', { title: 'Desktop Dev', cwd: 'C:/data/bots/dev', bot: { botId: 'dev', role: 'chat' } });
 const work = session('s_job', { title: 'Stop the flicker', status: 'running', bot: { botId: 'dev', role: 'job', jobId: 'job_aaaaaa' } });
 const settings = { folders: ['C:/work/app', 'C:/work/site'], folderStyles: {}, folderOrder: [], collapsedFolders: [], sidebarView: 'bots', defaultHarness: 'claude', defaultModelByHarness: {}, defaultPermissionMode: 'full-auto', providers: [] } as unknown as AppSettings;
@@ -142,7 +144,7 @@ describe('a bot’s jobs in the sidebar', () => {
     crew({ jobs: [old, queued, fresh, site, ended(1)] });
     render(<Sidebar />);
     expect(tree()).toEqual(['1:Desktop Dev', '2:Old but asks | Needs you', '2:Newest | Working', '2:Not started | Queued', '2:Ended | 1', '1:Website', '2:Site work | Checks running']);
-    expect(row('Old but asks').title).toBe('Old but asks\nWaiting for your answer in its session');
+    expect(row('Old but asks').title).toBe('Old but asks\nIt has a question. Open its session and answer it.');
     act(() => crew({ jobs: [{ ...fresh, sessionIds: ['s_new2'], pr, mergeRequest: { head: 'a', base: 'main', summary: 'x', at: 1, cardId: 'c' } }, { ...site, pr: { ...pr, checks: 'failed' } }] }));
     expect(tree()).toEqual(['1:Desktop Dev', '2:Newest | Ready to merge', '1:Website', '2:Site work | Checks failed']);
     expect(row('Newest').getAttribute('aria-label')).toBe('Newest, Ready to merge, Needs you');
@@ -167,6 +169,31 @@ describe('a bot’s jobs in the sidebar', () => {
     const strip = read(screen.getAllByTestId('ongoing-job'), '.ongoing-desc', '.bot-pill');
     expect(strip).toMatchObject({ 'Asks to merge': ['needs-you', 'Ready to merge'], 'Checks fail': ['review', 'Checks failed'], 'Checks go': ['review', 'Checks running'], 'Not started': ['queued', 'Queued'], Newest: ['working', 'Working'] });
     expect(read(screen.getAllByTestId('bot-job-row'), '.bot-job-title', '.bot-job-state')).toEqual(strip);
+  });
+
+  it('B-33: says on the card, above the composer and in the sidebar what runs on in the background, and keeps the time', () => {
+    vi.useFakeTimers({ now: new Date(2026, 0, 5, 12, 0, 30) });
+    try {
+      const now = Date.now();
+      const one = job({ live: { activeAt: now - 12 * 60_000 } });
+      const quiet = { ...work, status: 'idle' as const, ongoing: [{ id: 't', kind: 'task' as const, label: 'Draw 80 picture sheets', detail: 'local_bash', startedAt: now - 25 * 60_000 }] };
+      world({ jobs: [one] }, [chat, quiet]);
+      const Card = () => <JobCard job={useBots((s) => s.jobs[0]!)} />;
+      render(<><Sidebar /><OngoingActivityStrip session={chat} /><Card /></>);
+      const read = () => [screen.getByTestId('bot-job'), screen.getByTestId('ongoing-job')].map((place) => [place.dataset.status, place.querySelector('.bot-pill')?.textContent, place.querySelector('.bot-card-detail')?.textContent])
+        .concat([[screen.getByTestId('bot-job-row').dataset.status, screen.getByTestId('bot-job-row').querySelector('.bot-job-state')?.textContent, `app · ${screen.getByTestId('bot-job-row').title.split('\n')[1]}`]]);
+      const says = (...what: string[]) => expect(read()).toEqual([what, what, what]);
+      says('background', 'In background · 25m', 'app · Working in the background · 25m · Draw 80 picture sheets · last activity 12m ago');
+      // Bit by bit, as it is drawn: the clock's own minute passes halfway.
+      for (let n = 0; n < 6; n++) act(() => { vi.advanceTimersByTime(10_000); });
+      says('background', 'In background · 26m', 'app · Working in the background · 26m · Draw 80 picture sheets · last activity 13m ago');
+      act(() => { useBots.setState({ jobs: [{ ...one, live: { activeAt: now - 60 * 60_000, stuck: true } }] }); });
+      says('background', 'May be stuck', 'app · Working in the background · 26m · Draw 80 picture sheets · last activity 1h 1m ago · may be stuck');
+      act(() => { useBots.setState({ jobs: [{ ...one, live: { activeAt: now, next: 'you' } }] }); useStore.setState({ sessions: [chat, { ...work, status: 'idle' }] }); });
+      says('idle', 'Waits for you', 'app · Nothing is running. Write to the bot to carry on. · last activity 1m ago');
+      act(() => { useBots.setState({ jobs: [{ ...one, live: {} }] }); });
+      says('deciding', 'With the bot', 'app · The bot decides what comes next');
+    } finally { vi.useRealTimers(); }
   });
 
   it('opens the session its card opens and selects that row, and the bot still opens its chat', async () => {
@@ -335,6 +362,36 @@ describe('cards', () => {
     expect(calls('bots:job')).toEqual([{ id: 'job_aaaaaa', action: 'stop' }]);
   });
 
+  it('B-46: names the effort of a job, and the bot’s own beside it where the two differ', () => {
+    const shown = (jobOver: Partial<BotJob>, over: Partial<SessionMeta> = {}, botOver: Partial<Bot> = { effort: 'medium' }) => {
+      world({ bots: [bot(botOver)], jobs: [job(jobOver)] }, [chat, { ...work, ...over }, session('s_two', { config: { ...work.config, effort: 'high' } })]);
+      const { unmount } = render(<><JobCard job={job(jobOver)} /><OngoingActivityStrip session={chat} /></>);
+      expect(screen.getByTestId('ongoing-job').textContent, 'the strip has no room for it').not.toContain('medium');
+      const text = screen.queryByTestId('bot-effort')?.textContent;
+      unmount();
+      return text;
+    };
+    const at = (effort: 'medium' | 'high' | null) => ({ config: { ...work.config, effort } });
+    expect(shown({}, at('medium'))).toBe('medium');
+    expect(shown({}, at('high'))).toBe('high (bot: medium)');
+    expect(shown({ effort: 'high' }, { ...at('high'), activeEffort: 'medium' }), 'what it runs at now, not what it began with').toBe('medium');
+    expect(shown({ sessionIds: ['s_job', 's_two'] }, at('medium'))).toBe('medium, high (bot: medium)');
+    expect(shown({ sessionIds: [] })).toBe('medium');
+    expect(shown({ sessionIds: [], effort: 'high' })).toBe('high (bot: medium)');
+    expect(shown({}, at('high'), {})).toBe('high (bot: default)');
+    expect(shown({}, {}, {}), 'the harness decides').toBeUndefined();
+    expect(shown({ sessionIds: ['s_gone'] }), 'nobody can tell any more').toBeUndefined();
+  });
+
+  // As Claude's catalog says it, and as Pi's does.
+  it.each([{ supportedEfforts: [] }, { supportsReasoning: false }])('B-46: names no effort where the model takes none: %o', (takes) => {
+    const model = { provider: 'anthropic', model: 'claude-haiku' };
+    world({ bots: [bot({ effort: 'medium', model })] });
+    useStore.setState({ modelCatalog: { claude: { models: [{ provider: 'anthropic', id: 'claude-haiku', displayName: 'Haiku', ...takes }], loading: false } } } as never);
+    render(<JobCard job={job({ sessionIds: [] })} />);
+    expect(screen.queryByTestId('bot-effort')).toBeNull();
+  });
+
   it('B-12: says whether a job merges by itself or asks you, and switches between the two', async () => {
     const pr = { url: 'https://github.com/o/r/pull/12', number: 12, state: 'open' as const, head: 'a', base: 'main', checks: 'running' as const, merge: 'ready' as const };
     const mergeRequest = { head: 'a', base: 'main', summary: 'x', at: 1 };
@@ -370,11 +427,17 @@ describe('cards', () => {
   });
 
   it('B-15 and B-16: shows why nothing was removed, drops only after asking, and restores what was dropped', async () => {
-    const stuck = job({ ended: { outcome: 'landed', summary: 'x', at: 1 }, cleanup: { state: 'blocked', reason: '2 uncommitted files in app: a, b.', at: 1 } });
+    const left = job({ ended: { outcome: 'landed', summary: 'x', at: 1 }, cleanup: { state: 'blocked', why: 'files', reason: '2 files were never committed: a, b. Choose whether to keep or remove them.', at: 1 } });
     world({}, [{ ...work, status: 'idle' }]);
-    const view = render(<><JobCard job={stuck} /><ConfirmHost /></>);
-    expect(screen.getByRole('article').textContent).toContain('2 uncommitted files in app');
-    expect(buttons()).toEqual(['Open session', 'Clean up again', 'Drop']);
+    const forgot = render(<JobCard job={left} />);
+    expect(screen.getByRole('article').textContent).toContain('2 files were never committed: a, b.');
+    expect(buttons()).toEqual(['Open session', 'Keep work', 'Remove work']);
+    answers['bots:job'] = () => ({ message: 'Done.' });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Keep work' })); });
+    expect(calls('bots:job')).toEqual([{ id: 'job_aaaaaa', action: 'keep' }]);
+    forgot.unmount();
+    invoke.mockClear();
+    const view = render(<><JobCard job={job()} /><ConfirmHost /></>);
     fireEvent.click(screen.getByRole('button', { name: 'Drop' }));
     expect(calls('bots:job')).toEqual([]);
     answers['bots:job'] = () => ({ message: 'Dropped and cleaned up.' });
@@ -460,7 +523,7 @@ describe('the jobs above a bot’s composer', () => {
     expect(screen.getByTestId('ongoing-job').textContent).toMatch(/Working.*app · Started 3m ago/);
     act(() => { useStore.setState({ sessions: [chat, { ...work, status: 'awaiting' }] }); });
     expect(rows()).toEqual(['needs-you: Stop the flicker']);
-    expect(screen.getByTestId('ongoing-job').textContent).toContain('Waiting for your answer in its session');
+    expect(screen.getByTestId('ongoing-job').textContent).toContain('It has a question. Open its session and answer it.');
     act(() => { useBots.setState({ jobs: [job({ ended: { outcome: 'landed', summary: '', at: 1 }, cleanup: { state: 'pending', at: 1 } })] }); });
     expect(rows()).toEqual(['cleaning: Stop the flicker']);
     act(() => { useBots.setState({ jobs: [job({ ended: { outcome: 'landed', summary: '', at: 1 }, cleanup: { state: 'done', at: 1 } })] }); });
@@ -495,7 +558,10 @@ describe('the jobs above a bot’s composer', () => {
       [{ mayMerge: true, pr }, 'idle', ['Open session', 'PR 12', 'Ask me first', 'Drop']],
       [{ sessionIds: [] }, 'idle', ['Merge when ready', 'Drop']],
       [{ sessionIds: [], attention: { kind: 'start', text: 'No worktree.', at: 1 } }, 'idle', ['Merge when ready', 'Try again', 'Drop']],
-      [{ ended, cleanup: { state: 'blocked', reason: 'A file is open.', at: 1 } }, 'idle', ['Open session', 'Clean up again', 'Drop']]
+      [{ ended, cleanup: { state: 'blocked', reason: 'A file is open.', at: 1 } }, 'idle', ['Open session', 'Clean up again']],
+      [{ ended, cleanup: { state: 'blocked', why: 'stuck', reason: 'Restart Vocs Code.', at: 1 } }, 'idle', ['Open session']],
+      [{ ended, discard: true, cleanup: { state: 'blocked', why: 'open', reason: 'A program has it open.', at: 1 } }, 'idle', ['Open session', 'Keep work', 'Clean up again']],
+      [{ ended, cleanup: { state: 'blocked', why: 'large', reason: 'Too big.', at: 1 } }, 'idle', ['Open session', 'Keep work', 'Clean up again']]
     ];
     for (const [over, status, expected] of states) {
       world({ jobs: [job(over)] }, [chat, { ...work, status }]);
@@ -654,6 +720,13 @@ describe('making and changing a bot', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 
+  it('B-46: says that jobs follow its effort unless you ask', async () => {
+    render(<BotDialogs />);
+    act(() => editBot('dev'));
+    const dialog = await screen.findByRole('dialog', { name: 'Desktop Dev settings' });
+    expect(dialog.textContent).toContain('For its chat and its jobs. A job gets another level only if you ask for it.');
+  });
+
   it('leaves out an effort the chosen model does not have', async () => {
     const plain = { provider: 'anthropic', id: 'claude-haiku', displayName: 'Haiku', supportedEfforts: [] };
     world({ bots: [bot({ effort: 'medium', model: { provider: 'anthropic', model: 'claude-haiku' } })] });
@@ -708,4 +781,141 @@ it('B-23: starts with only the safe leftovers ticked, warns about the rest, and 
   answers['bots:restore'] = () => ({ branch: 'job/squashed' });
   await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: 'Restore branch' })); });
   expect(calls('bots:restore')).toEqual([{ id: 'rp_1' }]);
+});
+
+describe('a usage limit', () => {
+  const resetsAt = Date.now() + 2 * 3_600_000;
+  const at = new Date(resetsAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const line = `Paused: usage limit · continues at ${at}`;
+  const quiet = [chat, { ...work, status: 'idle' as const }];
+  const stopped = (limit: BotJob['limit'] = { resetsAt }) => job({ paused: { at: 1, sessions: ['s_job'] }, limit });
+  const buttons = (card: HTMLElement) => within(card).getAllByRole('button').map((button) => button.textContent);
+
+  it.each([
+    ['a helper, until the reset', { resetsAt }, true, 'background', `${line} · Working in the background`, '1 job working in the background'],
+    ['a helper, after it', {}, true, 'background', 'Paused: usage limit · continues once its background work is done · Working in the background', '1 job working in the background'],
+    ['a command that nobody waits for', { resetsAt }, false, 'paused', `${line} · Working in the background`, `Paused until ${at} · usage limit`],
+    ['a helper, when it needs the user', { needsYou: 'credits' as const }, true, 'needs-you', 'Out of paid usage.', 'Needs you: Stop the flicker']
+  ])('B-33, B-37: names what still runs in a paused job and can stop it: %s', (_what, limit, waits, status, detail, short) => {
+    const item = { id: 'subagent:1', kind: waits ? 'subagent' as const : 'task' as const, ...(waits ? {} : { detail: 'local_bash' }), label: 'Review the diff', startedAt: Date.now() - 600_000 };
+    const sessions = [chat, { ...work, status: 'idle' as const, ongoing: [item] }];
+    world({ jobs: [stopped(limit)] }, sessions);
+    render(<JobCard job={stopped(limit)} />);
+    const card = screen.getByTestId('bot-job');
+    expect(card.dataset.status).toBe(status);
+    expect(card.textContent).toContain(detail);
+    expect(card.textContent).toContain('Review the diff');
+    expect(buttons(card)).toEqual(expect.arrayContaining(['Stop', 'Continue now']));
+    expect(summarize(useBots.getState().bots[0]!, [stopped(limit)], sessions).line).toBe(short);
+  });
+
+  it('B-37: shows on the card, in the strip and in the sidebar when a job goes on, and lets the user decide', async () => {
+    world({ jobs: [stopped()] }, quiet);
+    answers['bots:job'] = ({ action }) => ({ message: action });
+    render(<><Sidebar /><OngoingActivityStrip session={chat} /><JobCard job={stopped()} /></>);
+    for (const place of ['bot-job', 'ongoing-job', 'bot-job-row']) expect(screen.getByTestId(place).dataset.status).toBe('paused');
+    expect(screen.getByTestId('bot-job').textContent).toContain(`Paused`);
+    for (const place of ['bot-job', 'ongoing-job']) expect(screen.getByTestId(place).textContent).toContain(line);
+    // The sidebar cuts a line short, so there the time comes first.
+    expect(screen.getByTestId('bot-row').textContent).toContain(`Paused until ${at} · usage limit`);
+    expect(screen.getByTestId('bot-job-row').title).toContain(line);
+    // Neither an error nor something that wants the user.
+    expect(screen.getByTestId('bot-row').dataset.status).toBe('idle');
+    expect(screen.getByTestId('ongoing-jobs').dataset.needs).toBeUndefined();
+    const card = screen.getByTestId('bot-job');
+    expect(buttons(card)).toEqual(['Open session', 'Continue now', 'Don’t continue', 'Merge when ready', 'Drop']);
+    await act(async () => { fireEvent.click(within(card).getByRole('button', { name: 'Continue now' })); });
+    await act(async () => { fireEvent.click(within(card).getByRole('button', { name: 'Don’t continue' })); });
+    expect(calls('bots:job')).toEqual([{ id: 'job_aaaaaa', action: 'continue' }, { id: 'job_aaaaaa', action: 'hold' }]);
+  });
+
+  it('says when the time is unknown, when it waits for the user, and when a queued job starts', () => {
+    const triesAt = resetsAt;
+    for (const [entry, text, offers] of [
+      [stopped({ triesAt }), `reset time unknown, tries again at ${at}`, ['Continue now', 'Don’t continue']],
+      [stopped({ resetsAt, off: true }), 'won’t continue by itself', ['Continue now']],
+      [stopped({ triesAt, needsYou: 'credits' }), 'Out of paid usage.', ['Continue now', 'Don’t continue']],
+      [job({ sessionIds: [], limit: { resetsAt } }), `Queued · usage limit · starts at ${at}`, ['Start now']]
+    ] as const) {
+      world({ jobs: [entry] }, quiet);
+      const { unmount } = render(<JobCard job={entry} />);
+      expect(screen.getByTestId('bot-job').textContent).toContain(text);
+      expect(buttons(screen.getByTestId('bot-job')).filter((name) => /now|Don’t/.test(name ?? ''))).toEqual(offers);
+      unmount();
+    }
+    expect(summarize(bot(), [stopped({ triesAt, needsYou: 'credits' })], quiet)).toMatchObject({ needs: 1, line: 'Needs you: Stop the flicker' });
+  });
+
+  it('shows in the bot’s own chat, with the same two choices', async () => {
+    world({ bots: [bot({ limit: { resetsAt } })], jobs: [] }, quiet);
+    answers['bots:limit'] = ({ action }) => ({ message: action });
+    const { rerender } = render(<><Sidebar /><OngoingActivityStrip session={{ ...chat, status: 'running' }} /></>);
+    expect(screen.queryByTestId('bot-limit')).toBeNull();
+    rerender(<><Sidebar /><OngoingActivityStrip session={chat} /></>);
+    expect(screen.getByTestId('bot-limit').textContent).toContain(line);
+    expect(screen.getByTestId('bot-row').textContent).toContain(`Paused until ${at}`);
+    await act(async () => confirm('Continue now'));
+    await act(async () => confirm('Don’t continue'));
+    expect(calls('bots:limit')).toEqual([{ id: 'dev', action: 'continue' }, { id: 'dev', action: 'hold' }]);
+  });
+});
+
+describe('an ended job that keeps its work', () => {
+  const asks = job({ id: 'job_asks', title: 'Forgot some files', sessionIds: [], createdAt: 5, ended: { outcome: 'finished', summary: 'x', at: 1 }, cleanup: { state: 'blocked', why: 'files', reason: '2 files were never committed: a, b. Choose whether to keep or remove them.', at: 1 } });
+  const idle = { ...work, status: 'idle' as const };
+
+  it('counts nowhere as needing you: not above the composer, in the sidebar or in the panel', async () => {
+    world({ jobs: [kept()] }, [chat, idle]);
+    const strip = render(<OngoingActivityStrip session={chat} />);
+    expect(strip.container.innerHTML).toBe('');
+    act(() => { useBots.setState({ jobs: [kept(), asks] }); });
+    expect(screen.getAllByTestId('ongoing-job').map((row) => row.dataset.jobId), 'one that does need you is still there').toEqual(['job_asks']);
+    strip.unmount();
+
+    expect(summarize(bot(), [kept()], [chat, idle])).toMatchObject({ needs: 0, line: 'Idle' });
+    expect(summarize(bot(), [kept(), asks], [chat, idle])).toMatchObject({ needs: 1, line: 'Needs you: Forgot some files' });
+
+    act(() => { useBots.setState({ jobs: [kept()] }); });
+    const side = render(<Sidebar />);
+    expect(screen.getByTestId('bot-row').getAttribute('data-status')).toBe('idle');
+    expect(screen.queryByTitle(/waiting for you/)).toBeNull();
+    if (screen.queryByTestId('bot-ended') === null) fireEvent.click(screen.getByTestId('bot-fold'));
+    await waitFor(() => expect(screen.queryByTestId('bot-ended')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('bot-ended'));
+    const row = screen.getByTestId('bot-job-row');
+    expect([row.dataset.status, row.getAttribute('aria-level'), row.getAttribute('aria-label')]).toEqual(['kept', '3', 'Stop the flicker, Work kept']);
+    side.unmount();
+
+    render(<RightPanel session={chat} gitPanelCache={new GitPanelCache()} />);
+    const panel = await screen.findByTestId('bot-jobs');
+    expect(within(panel).queryByRole('region', { name: 'Needs you' })).toBeNull();
+    const card = within(within(panel).getByRole('region', { name: 'Ended' })).getByRole('article');
+    expect(card.textContent).toContain('Work keptapp · Finished · Not merged: 11 commits are kept in its folder and branch.');
+  });
+
+  it('stays in the list however many jobs ended after it', () => {
+    const later = Array.from({ length: 30 }, (_, n) => job({ id: `job_l${n}`, title: `Later ${n}`, createdAt: 1000 + n, ended: { outcome: 'landed', summary: '', at: 1 }, cleanup: { state: 'done', at: 1 } }));
+    const shown = endedJobs([...later.toReversed(), kept({ createdAt: 1 })]);
+    expect(shown).toHaveLength(20);
+    expect(shown.slice(0, 2).map(({ title }) => title)).toEqual(['Stop the flicker', 'Later 29']);
+  });
+
+  it('is removed only after saying exactly what goes and what is kept', async () => {
+    world({ jobs: [kept()] }, [chat, idle]);
+    answers['bots:jobWork'] = () => ({ folders: ['C:/work/app/.vocs-code/worktrees/flicker'], branches: ['vocscode/flicker'], commits: 11, files: ['notes.md', 'plan.md'], agreed: ['seen'] });
+    answers['bots:job'] = () => ({ message: 'Removed. What it had is kept for 30 days.' });
+    render(<><JobCard job={kept()} /><ConfirmHost /></>);
+    expect(screen.getAllByRole('button').map((button) => button.textContent)).toEqual(['Open session', 'Remove kept work']);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Remove kept work' })); });
+    const dialog = screen.getByTestId('bot-removes');
+    expect([...dialog.querySelectorAll('li')].map((line) => line.textContent)).toEqual(['the folder C:/work/app/.vocs-code/worktrees/flicker', 'the branch vocscode/flicker', '11 commits that are not merged', '2 uncommitted files: notes.md, plan.md']);
+    expect(dialog.textContent).toContain('A restore point keeps the commits and uncommitted files for 30 days');
+    expect(calls('bots:job')).toEqual([]);
+    await act(async () => { confirm('Cancel'); });
+    expect(calls('bots:job')).toEqual([]);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Remove kept work' })); });
+    await act(async () => { confirm('Remove work'); });
+    expect(calls('bots:job')).toEqual([{ id: 'job_aaaaaa', action: 'remove', agreed: ['seen'] }]);
+    expect(useStore.getState().toasts.at(-1)?.text).toBe('Removed. What it had is kept for 30 days.');
+  });
 });

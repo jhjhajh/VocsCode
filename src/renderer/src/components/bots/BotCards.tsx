@@ -1,40 +1,95 @@
 /** Live cards for a bot's jobs and suggestions, drawn from current state wherever they appear. */
 import { useState } from 'react';
-import { jobDetail, jobPhase, jobStatus, mergesItself, type BotJob, type BotJobStatus, type BotRestorePoint } from '../../../../shared/bots';
+import { background, lastActivity } from '../../../../shared/bot-activity';
+import { botEffort, isPaused, jobDetail, jobPhase, jobStatus, mergesItself, type BotHeld, type BotJob, type BotJobStatus, type BotJobWork, type BotRestorePoint } from '../../../../shared/bots';
+import { effortOptionsFor, HARNESS_BY_ID } from '../../../../shared/harness-meta';
 import { invoke, invokeErrorMessage } from '../../api';
 import { basename, relTime } from '../../format';
 import { toastError, useStore } from '../../store';
 import { openJobPullRequest, sessionsOf, useBots, type OpenJob } from '../../store/bots';
+import { modelCatalogKey } from '../../store/types';
 import { askConfirm, Button, Icon, Spinner } from '../ui';
+import { LimitButtons, type LimitAction } from './BotLimit';
+import { useMinutes } from './minutes';
 import './bots.css';
 
 export const JOB_LABELS: Record<BotJobStatus, string> = {
-  queued: 'Queued', working: 'Working', deciding: 'With the bot', review: 'In review', 'needs-you': 'Needs you', cleaning: 'Cleaning up', done: 'Done', dropped: 'Dropped'
+  queued: 'Queued', working: 'Working', background: 'In background', paused: 'Paused', deciding: 'With the bot', idle: 'Waits for you', review: 'In review', 'needs-you': 'Needs you', cleaning: 'Cleaning up', kept: 'Work kept', done: 'Done', dropped: 'Dropped'
 };
 
 /** The one short state of a job in a list, the same in the sidebar and above the composer. */
 export const jobWord = ({ job, status, sessions }: OpenJob): string => jobPhase(job, status, sessions) ?? JOB_LABELS[status];
 
-const MARKS = { 'needs-you': 'alert', queued: 'clock', review: 'pr', done: 'check', dropped: 'x', deciding: 'activity', cleaning: 'activity' } as const;
+const MARKS = { 'needs-you': 'alert', queued: 'clock', paused: 'pause', review: 'pr', done: 'check', dropped: 'x', background: 'activity', deciding: 'robot', idle: 'clock', cleaning: 'activity', kept: 'archive' } as const;
 
 /** Its mark there. */
 export const JobMark = ({ status }: { status: BotJobStatus }) => (status === 'working' ? <Spinner size={12} /> : <Icon name={MARKS[status]} size={12} />);
 
+const many = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
+
+/** Nothing is left out: whoever removes this has to know what goes, and what comes back. */
+function RemovedWork({ work: { folders, branches, commits, files } }: { work: BotJobWork }) {
+  return (
+    <div className="bot-removes" data-testid="bot-removes">
+      <p>This deletes:</p>
+      <ul>
+        {folders.map((folder) => <li key={folder}>the folder <span className="mono">{folder}</span></li>)}
+        {branches.map((branch) => <li key={branch}>the branch <span className="mono">{branch}</span></li>)}
+        {commits > 0 && <li>{many(commits, 'commit')} that {commits === 1 ? 'is' : 'are'} not merged</li>}
+        {files.length > 0 && <li>{many(files.length, 'uncommitted file')}: {files.slice(0, 12).join(', ')}{files.length > 12 ? ` and ${files.length - 12} more` : ''}</li>}
+      </ul>
+      <p>A restore point keeps the commits and uncommitted files for 30 days, and this card can bring them back. Files that Git ignores, such as build output, are not in it.</p>
+    </div>
+  );
+}
+
+/** What can be done about work an ended job still holds. Trying to clean up again is only offered where something can have changed. */
+const HELD_ACTIONS: Record<BotHeld, readonly ('keep' | 'remove' | 'clean')[]> = {
+  commits: ['keep', 'remove'], files: ['keep', 'remove'], large: ['keep', 'clean'], repo: ['keep', 'clean'],
+  unfinished: ['clean'], shared: ['clean'], branch: ['clean'], open: ['clean'], locked: ['clean'], nested: ['clean'], submodules: ['clean'], git: ['keep', 'clean'], changed: ['clean'], other: ['clean'],
+  // Nothing gives before the app is started again, and then it goes on by itself.
+  stuck: []
+};
+
+/** How hard its sessions think, or will once it starts. Nothing where the model takes no effort, or nobody can tell. */
+function JobEffort({ job }: { job: BotJob }) {
+  const sessions = sessionsOf(job, useStore((s) => s.sessions));
+  const catalog = useStore((s) => s.modelCatalog);
+  const settings = useStore((s) => s.settings);
+  const bot = useBots((s) => s.bots.find((entry) => entry.id === job.botId));
+  if (!bot) return null;
+  const own = botEffort(bot, settings?.defaultEffort);
+  const runs = job.sessionIds.length
+    ? sessions.map(({ config, activeModel, activeEffort }) => ({ harness: config.harness, runtime: config.piRuntime, model: activeModel ?? config.model, effort: activeEffort ?? (config.effort === null ? undefined : config.effort ?? settings?.defaultEffort) }))
+    : [{ harness: bot.harness, runtime: undefined, model: bot.model ?? settings?.defaultModelByHarness[bot.harness], effort: job.effort ?? own }];
+  const levels = [...new Set(runs.flatMap(({ harness, runtime, model, effort }) => {
+    const info = catalog[modelCatalogKey(harness, runtime)]?.models.find((entry) => entry.id === model?.model && entry.provider === model.provider);
+    return effort && (info?.supportedEfforts || info?.supportsReasoning !== false) && effortOptionsFor(HARNESS_BY_ID[harness], info).length ? [effort] : [];
+  }))];
+  if (!levels.length) return null;
+  const differs = levels.some((level) => level !== own);
+  return <> · <span className="bot-effort" data-testid="bot-effort" data-differs={differs || undefined}
+    title={differs ? `Thinking effort of this job. ${bot.name} is set to ${own ?? 'no level'}.` : `Thinking effort, as set for ${bot.name}`}>{levels.join(', ')}{differs && ` (bot: ${own ?? 'default'})`}</span></>;
+}
+
 export function JobCard({ job }: { job: BotJob }) {
-  const status = jobStatus(job, sessionsOf(job, useStore((s) => s.sessions)));
+  useMinutes(!job.ended);
+  const sessions = sessionsOf(job, useStore((s) => s.sessions));
+  const status = jobStatus(job, sessions);
   return (
     <article className="bot-card" data-testid="bot-job" data-job-id={job.id} data-status={status} aria-label={`Job: ${job.title}`}>
       <div className="bot-card-head">
         <span className="bot-card-title" title={job.title}>{job.title}</span>
-        <span className="bot-pill" data-status={status}>{JOB_LABELS[status]}</span>
+        <span className="bot-pill" data-status={status}>{status === 'needs-you' ? JOB_LABELS[status] : jobWord({ job, status, sessions })}</span>
       </div>
-      <JobCardBody job={job} />
+      <JobCardBody job={job} effort />
     </article>
   );
 }
 
-/** What a job's card says and offers under its title, on the card and in the strip above the composer. */
-export function JobCardBody({ job }: { job: BotJob }) {
+/** What a job's card says and offers under its title, on the card and in the strip above the composer, which has no room for the effort. */
+export function JobCardBody({ job, effort }: { job: BotJob; effort?: boolean }) {
+  useMinutes(!job.ended);
   const sessions = useStore((s) => s.sessions);
   const points = useBots((s) => s.restore);
   const bot = useBots((s) => s.bots.find((entry) => entry.id === job.botId));
@@ -56,7 +111,7 @@ export function JobCardBody({ job }: { job: BotJob }) {
       setBusy(false);
     }
   };
-  const run = (action: 'stop' | 'drop' | 'clean' | 'start' | 'merge' | 'ask') => act(async () => (await invoke('bots:job', { id: job.id, action })).message);
+  const run = (action: 'stop' | 'drop' | 'clean' | 'start' | 'merge' | 'ask' | 'keep' | 'remove' | LimitAction, agreed?: string[]) => act(async () => (await invoke('bots:job', { id: job.id, action, ...(agreed ? { agreed } : {}) })).message);
   const drop = async (anchor: HTMLElement) => {
     if (!await askConfirm({
       title: `Drop “${job.title}”?`, anchor, danger: true, confirmLabel: 'Drop job',
@@ -65,19 +120,35 @@ export function JobCardBody({ job }: { job: BotJob }) {
     })) return;
     await run('drop');
   };
+  const removeWork = async (anchor: HTMLElement) => {
+    setBusy(true);
+    let work: BotJobWork;
+    // As it is now: somebody may have worked in it since the job ended.
+    try { work = await invoke('bots:jobWork', { id: job.id }); } catch (error) { toastError(error); return; } finally { setBusy(false); }
+    if (!await askConfirm({ title: `Remove the work of “${job.title}”?`, anchor, danger: true, confirmLabel: 'Remove work', body: <RemovedWork work={work} /> })) return;
+    await run('remove', work.agreed);
+  };
+  // A calm one that holds no work goes by itself, and one that is kept already needs no second yes.
+  const held = job.cleanup?.state === 'blocked' ? HELD_ACTIONS[job.cleanup.why ?? 'other'].filter((action) => !job.cleanup?.calm || action === 'remove') : [];
+  // What the user wanted removed can still be kept while something is in the way.
+  const keeps = held.includes('keep') || held.includes('clean') && (job.discard || job.ended?.outcome === 'dropped' && !job.keep);
   const pr = job.pr;
+  const last = lastActivity(job);
   return (
     <>
-      <div className="bot-card-detail">{basename(job.projectRoot)} · {status === 'working' ? `Started ${relTime(job.createdAt)}${job.pr ? ` · PR ${job.pr.number}` : ''}${merges ? ' · merges when ready' : ''}` : jobDetail(job, status, own, merges)}</div>
+      <div className="bot-card-detail">{basename(job.projectRoot)}{effort && <JobEffort job={job} />} · {status === 'working' ? `Started ${relTime(job.createdAt)}${job.pr ? ` · PR ${job.pr.number}` : ''}${merges ? ' · merges when ready' : ''}${last && ` · ${last}`}` : jobDetail(job, status, own, merges)}</div>
       <div className="bot-card-actions">
         {first && <Button size="sm" onClick={() => void useStore.getState().setActive(first.id).catch(toastError)}>Open session</Button>}
         {pr && first && <Button size="sm" variant="ghost" icon="pr" onClick={() => void openJobPullRequest(pr.url).catch(toastError)}>PR {pr.number}</Button>}
-        {status === 'working' && <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run('stop')}>Stop</Button>}
+        {(status === 'working' || status === 'background' || isPaused(job) && background(own).length > 0) && <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run('stop')}>Stop</Button>}
+        {job.limit && !job.attention && status !== 'working' && !own.some((session) => session.status === 'awaiting') && <LimitButtons limit={job.limit} busy={busy} starts={!job.paused} run={(action) => void run(action)} />}
         {!job.ended && !job.plain && !job.mergeRequest?.cardId && <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(merges ? 'ask' : 'merge')}
           title={merges ? 'Shows you a card to decide on instead' : 'Merges without asking you, once the bot calls it ready and its checks pass'}>{merges ? 'Ask me first' : 'Merge when ready'}</Button>}
         {!job.ended && job.attention?.kind === 'start' && <Button size="sm" disabled={busy} onClick={() => void run('start')}>Try again</Button>}
-        {job.cleanup?.state === 'blocked' && <Button size="sm" disabled={busy} onClick={() => void run('clean')}>Clean up again</Button>}
-        {(!job.ended || job.cleanup?.state === 'blocked') && <Button size="sm" variant="ghost" disabled={busy} onClick={(e) => void drop(e.currentTarget)}>Drop</Button>}
+        {keeps && <Button size="sm" disabled={busy} title="Leaves everything where it is and stops asking" onClick={() => void run('keep')}>Keep work</Button>}
+        {held.includes('clean') && <Button size="sm" disabled={busy} onClick={() => void run('clean')}>Clean up again</Button>}
+        {held.includes('remove') && <Button size="sm" variant="ghost" disabled={busy} onClick={(e) => void removeWork(e.currentTarget)}>{status === 'kept' ? 'Remove kept work' : 'Remove work'}</Button>}
+        {!job.ended && <Button size="sm" variant="ghost" disabled={busy} onClick={(e) => void drop(e.currentTarget)}>Drop</Button>}
         {kept.map((point) => <RestoreButton key={point.id} point={point} named={kept.length > 1} />)}
       </div>
     </>

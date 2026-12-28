@@ -51,7 +51,7 @@
   .bot-job-row[data-status='needs-you'] { color: var(--fg); }
   .bot-job-row[data-status='needs-you'] .bot-job-title { font-weight: 600; }
   .bot-job-row[data-status='needs-you'] :is(.bot-job-mark, .bot-job-state) { color: var(--amber); font-weight: 600; }
-  .bot-job-row[data-status='working'] :is(.bot-job-mark, .bot-job-state) { color: var(--blue); }
+  .bot-job-row:is([data-status='working'], [data-status='background']) :is(.bot-job-mark, .bot-job-state) { color: var(--blue); }
   .bot-job-row.ended .bot-job-title { flex: 0 1 auto; }
   /* A narrow sidebar keeps the title readable: the state goes under it. */
   @container (max-width: 235px) {
@@ -67,9 +67,14 @@
   .bot-card-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .bot-card-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
   .bot-card-detail { color: var(--fg-muted); font-size: 12.5px; overflow-wrap: anywhere; }
+  .bot-effort[data-differs] { color: var(--fg); }
+  .bot-removes { font-size: 13px; line-height: 1.5; }
+  .bot-removes > :is(p, ul) { margin: 0 0 8px; }
+  .bot-removes > ul { padding-left: 18px; }
+  .bot-removes .mono { overflow-wrap: anywhere; }
   .bot-card-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
   .bot-pill { flex-shrink: 0; padding: 1px 7px; border-radius: 5px; background: var(--bg-hover); color: var(--fg-muted); font-size: 11px; font-weight: 600; }
-  .bot-pill[data-status='working'] { background: var(--blue-soft); color: var(--blue); }
+  .bot-pill:is([data-status='working'], [data-status='background']) { background: var(--blue-soft); color: var(--blue); }
   .bot-pill[data-status='needs-you'] { background: var(--amber-soft); color: var(--amber); }
   .bot-pill[data-status='review'] { background: var(--purple-soft); color: var(--purple); }
   .bot-pill[data-status='done'] { background: var(--green-soft); color: var(--green); }
@@ -88,10 +93,18 @@
   .bot-reply > div + div:not(.msg-foot) { margin-top: 8px; }
   .bot-note { display: flex; align-items: flex-start; gap: 6px; padding: 0 0 12px; color: var(--fg-faint); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
   .bot-note > .icon { flex: none; margin-top: 2.5px; color: var(--red); }
+  .bot-note[data-tone='paused'] > .icon { color: var(--fg-faint); }
   .bot-note[data-tone='problem'] { color: var(--fg-muted); font-size: 13px; }
   .bot-status { position: relative; min-height: 20px; color: var(--fg-muted); font-size: 12.5px; line-height: 20px; }
   .bot-status-line { display: flex; align-items: center; gap: 8px; }
   .bot-status-spoken { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+  .bot-limit .ongoing-head { flex-wrap: wrap; gap: 4px 8px; }
+  .bot-limit .ongoing-head > .icon { flex: none; color: var(--fg-muted); }
+  .bot-limit-text { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
+  .bot-limit-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+  .bot-limit[data-needs] { border-color: color-mix(in srgb, var(--amber) 55%, var(--border)); }
+  .bot-limit[data-needs] .ongoing-head > .icon { color: var(--amber); }
 
   .bot-panel { display: flex; flex-direction: column; gap: 14px; padding: 14px; }
   .bot-panel section { display: flex; flex-direction: column; gap: 8px; min-width: 0; }

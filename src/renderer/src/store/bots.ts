@@ -1,6 +1,7 @@
 /** Bots, their jobs and suggestions, mirrored from the main process, and which bot dialog is open. */
 import { create } from 'zustand';
-import { EMPTY_BOTS, isOpenJob, jobStatus, type Bot, type BotJob, type BotJobStatus, type BotsSnapshot } from '../../../shared/bots';
+import { limitShort } from '../../../shared/bot-limits';
+import { EMPTY_BOTS, isOpenJob, isOverJob, jobStatus, type Bot, type BotJob, type BotJobStatus, type BotsSnapshot } from '../../../shared/bots';
 import type { SessionMeta } from '../../../shared/types';
 import { canInvoke, invoke, on } from '../api';
 import { toastError, useStore } from '../store';
@@ -24,6 +25,13 @@ export const canUseBots = (): boolean => canInvoke('bots:snapshot');
 
 /** How many ended jobs a list shows, newest first. */
 export const ENDED_JOBS_SHOWN = 20;
+
+/** The ended ones among these, which come newest first. Those that still hold something lead and are never cut off, since nothing else shows where that is. */
+export function endedJobs(jobs: readonly BotJob[]): BotJob[] {
+  const ended = jobs.filter(isOverJob);
+  const holding = ended.filter(isOpenJob);
+  return [...holding, ...ended.filter((job) => !isOpenJob(job)).slice(0, Math.max(0, ENDED_JOBS_SHOWN - holding.length))];
+}
 
 /** One subscription per window, independent of what is mounted. */
 export function connectBots(): () => void {
@@ -96,7 +104,7 @@ export function useOpenJobs(session: SessionMeta): OpenJob[] {
   const botId = chatBotId(session);
   const jobs = useBots((s) => (botId ? s.jobs : NO_JOBS));
   const sessions = useStore((s) => (botId ? s.sessions : NO_SESSIONS));
-  return jobs.filter((job) => job.botId === botId && isOpenJob(job))
+  return jobs.filter((job) => job.botId === botId && !isOverJob(job))
     .map((job) => withStatus(job, sessions))
     .sort((a, b) => jobRank(a.status) - jobRank(b.status) || b.job.createdAt - a.job.createdAt);
 }
@@ -113,20 +121,26 @@ export interface BotSummary {
 /** The one line under a bot's name: what wants you first, then what is going on. */
 export function summarize(bot: Bot, jobs: readonly BotJob[], sessions: readonly SessionMeta[]): BotSummary {
   const chat = sessions.find((session) => session.id === bot.chatSessionId);
-  const open = jobs.filter((job) => job.botId === bot.id && isOpenJob(job)).map((job) => ({ job, status: jobStatus(job, sessionsOf(job, sessions)) }));
+  const open = jobs.filter((job) => job.botId === bot.id && !isOverJob(job)).map((job) => ({ job, status: jobStatus(job, sessionsOf(job, sessions)) }));
   const having = (...wanted: BotJobStatus[]) => open.filter(({ status }) => wanted.includes(status));
   const waiting = having('needs-you');
   const asks = chat?.status === 'awaiting' ? 1 : 0;
   const working = having('working').length;
-  const needs = waiting.length + asks;
+  const behind = having('background').length;
+  const alone = !waiting.length && !!bot.limit?.needsYou && !bot.limit.off ? 1 : 0;
+  const needs = waiting.length + asks + alone;
   const failed = chat?.status === 'error' || chat?.unseenFailed === true;
   const many = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
-  const says = (line: string): BotSummary => ({ needs, working, failed, line });
+  const says = (line: string): BotSummary => ({ needs, working: working + behind, failed, line });
   if (asks) return says('Has a question for you');
   const [first] = waiting;
   if (first) return says(`Needs you: ${first.job.title}`);
   if (chat?.status === 'running' || chat?.status === 'starting') return says('Thinking…');
+  if (bot.limit) return says(limitShort(bot.limit));
   if (failed) return says('Couldn’t answer. Open it to see why.');
   if (working) return says(`${many(working, 'job')} working`);
+  if (behind) return says(`${many(behind, 'job')} working in the background`);
+  const [paused] = having('paused');
+  if (paused) return says(limitShort(paused.job.limit ?? {}));
   return says(open.length ? many(open.length, 'open job') : 'Idle');
 }

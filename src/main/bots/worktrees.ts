@@ -3,21 +3,27 @@
  * that work is finished; callers do, and every removal is checked again right before it happens.
  */
 import { randomBytes } from 'node:crypto';
-import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { RESTORE_DAYS, type BotRestorePoint } from '../../shared/bots';
+import { RESTORE_DAYS, type BotHeld, type BotRestorePoint } from '../../shared/bots';
 import { git, gitRoot, gitBin, logGit, BASE_BRANCHES } from '../git/exec';
 import { spawnTool } from '../harness/spawn';
 import { runCapture } from '../runtime';
 import { errorMessage } from '../util/async';
-import { exists, writeText } from '../util/fs';
+import { diskFs as fs, onDisk } from '../util/disk-fs';
+import { writeText } from '../util/fs';
 import { isWithin, pathKey, samePath } from '../util/paths';
+import { alone, removeAll, type RemoveTreeOptions } from '../util/remove-tree';
 
 /** Something already gone reads as nothing; any other failure is still a failure. */
-function absent(error: NodeJS.ErrnoException): undefined {
+export function absent(error: NodeJS.ErrnoException): undefined {
   if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return undefined;
   throw error;
+}
+
+/** What kept something from being removed, for whoever has to say what can be done about it. */
+export class Held extends Error {
+  constructor(readonly why: BotHeld, message: string, /** The file or folder it is about. */ readonly file?: string) { super(message); }
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -178,7 +184,7 @@ type GitCommand = (args: string[], input?: string) => Promise<string>;
 async function hiddenFiles(cwd: string): Promise<{ there: string[]; absent: string[] } | null> {
   const flagged = await flaggedFiles(cwd);
   if (!flagged) return null;
-  const present = new Set((await Promise.all(flagged.map(async (name) => await exists(path.join(cwd, name)) ? [name] : []))).flat());
+  const present = new Set((await Promise.all(flagged.map(async (name) => await onDisk(path.join(cwd, name)) ? [name] : []))).flat());
   return { there: [...present], absent: flagged.filter((name) => !present.has(name)) };
 }
 
@@ -264,7 +270,7 @@ async function snapshot(cwd: string, head: string): Promise<Snapshot> {
     return command(['write-tree']);
   }, cwd);
   const index = (await git(cwd, ['rev-parse', '--path-format=absolute', '--git-path', 'index'])).stdout.trim();
-  if (!index || !await exists(index)) return { files };
+  if (!index || !await onDisk(index)) return { files };
   const staged = await withOwnIndex(async (command, copy) => {
     await fs.copyFile(index, copy);
     return command(['write-tree']);
@@ -286,10 +292,10 @@ export async function saveRestorePoint(input: { root: string; head: string; bran
   let sha = head;
   let tree: string | undefined;
   if (checkout && changed.length) {
-    if (changed.some((name) => name.endsWith('/'))) throw new Error('Another repository lives inside it. Move it out first.');
+    if (changed.some((name) => name.endsWith('/'))) throw new Held('repo', 'Another repository lives inside it. Move it out first.');
     let bytes = 0;
     for (const name of changed) bytes += (await fs.lstat(path.join(checkout, name)).catch(absent))?.size ?? 0;
-    if (bytes > MAX_SNAPSHOT_BYTES) throw new Error('Its uncommitted files are too large to keep a copy of. Commit or remove them first.');
+    if (bytes > MAX_SNAPSHOT_BYTES) throw new Held('large', 'Its uncommitted files are too large to keep a copy of. Commit or remove them first.');
     const { files, staged } = await snapshot(checkout, head);
     tree = nameOf({ files, ...(staged ? { staged } : {}) });
     sha = await withOwnIndex(async (command) => {
@@ -319,16 +325,22 @@ export async function restoreBranch(point: BotRestorePoint): Promise<string> {
 }
 
 /** Junctions and symlinks go first and only as links, so deleting the folder cannot reach what they point at. */
-async function unlinkLinks(dir: string): Promise<void> {
+async function unlinkLinks(dir: string, { progress, signal }: RemoveTreeOptions): Promise<void> {
   const pending = [dir];
   while (pending.length) {
-    await Promise.all(pending.splice(0, 32).map(async (folder) => {
-      for (const entry of await fs.readdir(folder, { withFileTypes: true })) {
+    signal?.throwIfAborted();
+    // Also after one failed, the others are waited for: nothing may still be at work here once this returns.
+    const looked = await Promise.allSettled(pending.splice(0, 32).map(async (folder) => {
+      const entries = await fs.readdir(folder, { withFileTypes: true });
+      progress?.();
+      for (const entry of entries) {
+        signal?.throwIfAborted();
         const target = path.join(folder, entry.name);
         if (entry.isSymbolicLink()) await fs.unlink(target);
         else if (entry.isDirectory()) pending.push(target);
       }
     }));
+    for (const one of looked) if (one.status === 'rejected') throw one.reason;
   }
 }
 
@@ -355,13 +367,49 @@ const isChecked = async (location: string): Promise<boolean> => (await fs.lstat(
 export const isHalfRemoved = async (location: string): Promise<boolean> => isHeld(location) && await isChecked(location);
 
 /** The deletion had started, so the folder is no longer whole. */
-export class RemovalCutShort extends Error {}
+export class RemovalCutShort extends Held {}
+
+function cutShort(error: unknown): RemovalCutShort {
+  const { code, path: file } = error as NodeJS.ErrnoException;
+  return file && (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES')
+    ? new RemovalCutShort('open', `It was only partly removed: Something still has ${file} open. Close it, or restart Vocs Code, and try again.`, file)
+    : new RemovalCutShort('other', `It was only partly removed: ${errorMessage(error)}`);
+}
+
+/** Only a folder that was checked in its holding place gets here. */
+async function deleteChecked(staged: string, options: RemoveTreeOptions, dispose?: (dir: string) => Promise<void>): Promise<void> {
+  try {
+    await alone(staged, options, async () => {
+      await unlinkLinks(staged, options);
+      if (dispose) await dispose(staged);
+      else await removeAll(staged, options);
+      if (await onDisk(staged)) throw new Error('Some files in the worktree could not be deleted.');
+    });
+  } catch (error) {
+    throw cutShort(error);
+  }
+}
+
+/**
+ * Finishes a deletion that was cut short after Git had forgotten the folder: with its `.git` file gone,
+ * any `git worktree prune` in the project drops it. Anything else that is there stays.
+ */
+export async function finishRemoval(root: string, location: string, options: RemoveTreeOptions = {}): Promise<void> {
+  if (!await isHalfRemoved(location)) return;
+  const entries = await listWorktrees(root);
+  if (!entries) throw new Error('Git could not list this project’s worktrees.');
+  if (entries.some((entry) => isWithin(location, entry.path, { allowRoot: true }))) return;
+  const stat = await fs.lstat(location).catch(absent);
+  if (stat && !stat.isDirectory()) throw new Error('The worktree path is a link, not a folder.');
+  if (stat) await deleteChecked(location, options);
+  await dropHolding(path.dirname(location));
+}
 
 /**
  * Deletes one registered worktree folder and its registration; the branch stays. The folder is moved
  * aside first, which Windows refuses while anything still has it open, so a folder in use is left whole.
  */
-export async function removeCheckout(root: string, target: string, expect: {
+export async function removeCheckout(root: string, target: string, expect: RemoveTreeOptions & {
   head: string;
   /** The uncommitted files that were saved, by the name saving them returned. Without it there must be none. */
   tree?: string;
@@ -373,58 +421,57 @@ export async function removeCheckout(root: string, target: string, expect: {
   const entries = await listWorktrees(root) ?? [];
   const entry = entries.find((candidate) => samePath(candidate.path, target));
   if (!main || !entry) throw new Error('Git no longer lists this worktree.');
-  if (entry.locked) throw new Error('The worktree is locked.');
+  if (entry.locked) throw new Held('locked', 'The worktree is locked.');
   if (isWithin(target, main, { allowRoot: true }) || entries.some((other) => other !== entry && isWithin(target, other.path, { allowRoot: true }))) {
-    throw new Error('Another checkout lives inside this folder.');
+    throw new Held('nested', 'Another checkout lives inside this folder.');
   }
   let staged = entry.path;
-  if (await exists(entry.path)) {
+  if (await onDisk(entry.path)) {
     const stat = await fs.lstat(entry.path);
     if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('The worktree path is a link, not a folder.');
     if (!await isHalfRemoved(entry.path)) {
-      if (entry.head !== expect.head) throw new Error('The worktree has newer commits than the ones that were checked.');
+      if (entry.head !== expect.head) throw new Held('changed', 'The worktree has newer commits than the ones that were checked.');
       const unchanged = async (place: string): Promise<boolean> => {
         const [state, tip] = await Promise.all([checkoutState(place), git(place, ['rev-parse', 'HEAD'])]);
-        if (!state.changed) throw new Error('Git could not check the worktree for uncommitted files.');
+        if (!state.changed) throw new Held('git', 'Git could not check the worktree for uncommitted files.');
         return tip.stdout.trim() === expect.head && (expect.tree ? nameOf(await snapshot(place, expect.head)) === expect.tree : !state.changed.length);
       };
       if (isHeld(entry.path)) {
-        if (!await unchanged(entry.path)) throw new Error(`It changed while it was being removed. It is in ${entry.path} now.`);
+        if (!await unchanged(entry.path)) throw new Held('changed', `It changed while it was being removed. It is in ${entry.path} now.`);
       } else {
-        if (!await unchanged(entry.path)) throw new Error('The worktree has uncommitted files.');
+        if (!await unchanged(entry.path)) throw new Held('changed', 'The worktree has uncommitted files.');
         const parent = await fs.mkdtemp(path.join(path.dirname(entry.path), REMOVING));
         staged = path.join(parent, path.basename(entry.path));
         await expect.moving?.(staged);
         for (const wait of [...LET_GO_MS, undefined]) {
+          if (expect.signal?.aborted) await dropEmpty(parent);
+          expect.signal?.throwIfAborted();
           const moved = await git(root, ['worktree', 'move', '--', entry.path, staged], 60_000);
           if (moved.code === 0) break;
           const submodules = /submodule/i.test(moved.stderr);
           if (wait === undefined || submodules) {
             await dropEmpty(parent);
-            throw new Error(submodules ? 'It contains submodules, which Git will not move or remove.' : 'A program still has a file open in this worktree. Close it and try again.');
+            throw submodules ? new Held('submodules', 'It contains submodules, which Git will not move or remove.', entry.path) : new Held('open', 'A program still has a file open in this worktree. Close it and try again.');
           }
           await new Promise((resolve) => setTimeout(resolve, wait));
         }
+        expect.signal?.throwIfAborted();
         // Somebody may have written to it since the check. From here on nothing has it open under its old name.
         if (!await unchanged(staged)) {
           const back = await git(root, ['worktree', 'move', '--', staged, entry.path], 60_000);
           if (back.code === 0) await dropEmpty(parent);
-          throw new Error(`It changed while it was being removed, so nothing was deleted.${back.code === 0 ? '' : ` It is in ${staged} now.`}`);
+          throw new Held('changed', `It changed while it was being removed, so nothing was deleted.${back.code === 0 ? '' : ` It is in ${staged} now.`}`);
         }
       }
+      expect.signal?.throwIfAborted();
       await writeText(path.join(path.dirname(staged), CHECKED), '');
     }
-    try {
-      await unlinkLinks(staged);
-      if (expect.dispose) await expect.dispose(staged);
-      else await fs.rm(staged, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-      if (await exists(staged)) throw new Error('Some files in the worktree could not be deleted.');
-    } catch (error) {
-      throw new RemovalCutShort(`It was only partly removed: ${errorMessage(error)}`);
-    }
+    await deleteChecked(staged, expect, expect.dispose);
   }
+  // The folder is gone, so what was saved of it has to stay.
+  if (expect.signal?.aborted) throw new RemovalCutShort('other', 'Git still lists the worktree.');
   const unregistered = await git(root, ['worktree', 'remove', '--force', '--', staged], 60_000);
-  if (unregistered.code !== 0 && (await listWorktrees(root))?.some((candidate) => samePath(candidate.path, staged))) throw new RemovalCutShort('Git kept the worktree registration.');
+  if (unregistered.code !== 0 && (await listWorktrees(root))?.some((candidate) => samePath(candidate.path, staged))) throw new RemovalCutShort('other', 'Git kept the worktree registration.');
   if (isHeld(staged)) await dropHolding(path.dirname(staged));
 }
 
@@ -434,9 +481,9 @@ export async function deleteBranch(root: string, branch: string, head: string): 
   if ((await git(root, ['show-ref', '--verify', '--quiet', ref])).code !== 0) return;
   // Git's own delete doesn't take the commit it must still be at; this one does, but doesn't look for checkouts.
   const checkouts = await listCheckouts(root);
-  if (!checkouts || checkouts.some((entry) => entry.branch === branch)) throw new Error(`Branch ${branch} is still in use.`);
+  if (!checkouts || checkouts.some((entry) => entry.branch === branch)) throw new Held('branch', `Branch ${branch} is still in use.`);
   const removed = await git(root, ['update-ref', '-d', ref, head]);
-  if (removed.code !== 0) throw new Error(`Branch ${branch} has newer commits than the ones that were checked.`);
+  if (removed.code !== 0) throw new Held('changed', `Branch ${branch} has newer commits than the ones that were checked.`);
   await git(root, ['config', '--local', '--remove-section', `branch.${branch}`]);
 }
 

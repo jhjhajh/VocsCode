@@ -16,6 +16,7 @@ import type {
 } from '../shared/types';
 import { modelName } from '../shared/model-names';
 import type { NotificationSoundEvent } from '../shared/notification-sounds';
+import type { LimitedTurn } from '../shared/usage-limit';
 import type { AnalyticsStore } from './analytics';
 import type { HarnessAdapter } from './harness/types';
 import type { ResolvedServer } from './mcp/effective';
@@ -96,7 +97,7 @@ export interface SessionBots {
   release(sessionId: string): void;
   /** The user sends this now, or an earlier message anew. It is unread until it is delivered, or turns out not to be. */
   typed(meta: SessionMeta, message: { item: string; text: string }): void;
-  /** The user's message is about to go out. Returns where its jobs stand, to put in front of what they typed. */
+  /** The user's message is about to go out. Returns where its jobs stand, or what a job has to know first, to put in front of what they typed. */
   userTurn(meta: SessionMeta, turn: { item: string; withState: boolean }): string | undefined;
   /** That message starts a turn now. */
   delivered(meta: SessionMeta, item: string): void;
@@ -107,7 +108,7 @@ export interface SessionBots {
   /** Its bot's name, which a job's session is announced under. */
   nameOf(meta: SessionMeta): string | undefined;
   /** True keeps a finished turn from being marked unread or announced. */
-  quietTurn(meta: SessionMeta): boolean;
+  quietTurn(meta: SessionMeta, turn: LimitedTurn): boolean;
 }
 
 export interface ControlledTurnResult {

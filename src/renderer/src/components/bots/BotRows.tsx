@@ -11,6 +11,7 @@ import { groupSidebarBots, type SidebarBotGroup } from '../sidebar/nav';
 import { Button, Icon } from '../ui';
 import { BotAvatar } from './BotAvatar';
 import { JOB_LABELS, JobMark, jobWord } from './BotCards';
+import { useMinutes } from './minutes';
 
 /** Where a row sits in the tree, for screen readers, and its place in the tab order: one stop for the whole tree. */
 interface TreeItem {
@@ -133,7 +134,7 @@ export function BotRows({ sessions: all, archived }: { sessions: SessionMeta[]; 
         const count = row.group.ended.length;
         const toggle = () => useBots.setState({ showEnded: row.open ? showEnded.filter((id) => id !== bot.id) : [...showEnded, bot.id] });
         return (
-          <div key={row.key} {...item} className={`bot-job-row ended${last ? ' last' : ''}`} data-testid="bot-ended" aria-expanded={row.open} aria-label={`Ended jobs, ${count}`} title={count === ENDED_JOBS_SHOWN ? `The last ${count} ended jobs` : undefined} data-fold onClick={toggle}>
+          <div key={row.key} {...item} className={`bot-job-row ended${last ? ' last' : ''}`} data-testid="bot-ended" aria-expanded={row.open} aria-label={`Ended jobs, ${count}`} title={count >= ENDED_JOBS_SHOWN ? `The last ${count} ended jobs` : undefined} data-fold onClick={toggle}>
             <span className="bot-job-mark" aria-hidden><Icon name={row.open ? 'chevron' : 'chevronRight'} size={12} /></span>
             <span className="bot-job-title">Ended</span>
             <span className="bot-job-state">{count}</span>
@@ -185,6 +186,7 @@ function BotRow({ item, group: { bot, open: openJobs, ended, expanded }, session
 }
 
 function JobRow({ item, bot, entry, active, last }: { item: TreeItem; bot: Bot; entry: OpenJob; active: boolean; last: boolean }) {
+  useMinutes();
   const { job, status, sessions } = entry;
   const state = jobWord(entry);
   const [first] = sessions;

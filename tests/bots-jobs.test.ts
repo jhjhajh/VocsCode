@@ -8,7 +8,7 @@ import { UNCONFIRMED } from '../src/main/git/pr-merge';
 import { jobStatus } from '../src/shared/bots';
 import type { PrFacts } from '../src/main/git';
 import type { TranscriptItem } from '../src/shared/types';
-import { closeWorlds, git, makeWorld, there, withJob, type World } from './support/bots';
+import { closeWorlds, eventually, git, makeWorld, there, withJob, type World } from './support/bots';
 
 vi.mock('../src/main/harness/registry', () => ({ createAdapter: vi.fn() }));
 /** What storing an attachment, or taking a harness back to an earlier message, waits for. */
@@ -101,6 +101,23 @@ describe('starting work', () => {
     expect(git(world.repo, 'worktree', 'list').split('\n')).toHaveLength(1);
   });
 
+  it('B-06: gives a job its brief once, even if its turn is over before that is noted down', async () => {
+    const world = await makeWorld();
+    const jobs = Reflect.get(world.service, 'jobs') as { briefed(id: string, sessionId: string): Promise<unknown> };
+    const { briefed } = jobs;
+    let save = () => {};
+    const saving = new Promise<void>((resolve) => { save = resolve; });
+    vi.spyOn(jobs, 'briefed').mockImplementation(async (...args) => { await saving; return briefed.apply(jobs, args); });
+    await withJob(world);
+    await eventually(() => expect(Object.keys(world.jobOf('Fix the flicker').seenTurns)).toHaveLength(1));
+    // Its place is free for others now, so the app looks for what waits for one.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(world.jobTurns).toEqual(['Brief for Fix the flicker']);
+    save();
+    await eventually(() => expect(world.jobOf('Fix the flicker').briefs ?? {}).toEqual({}));
+    expect(world.jobTurns).toHaveLength(1);
+  });
+
   it('B-06: queues past three, starts the next when one frees, and holds a job behind another', async () => {
     const world = await makeWorld();
     const waiting: (() => void)[] = [];
@@ -162,7 +179,7 @@ describe('starting work', () => {
     await world.manager.send(bot.chatSessionId!, { text: 'Four things' });
     await vi.waitFor(() => expect(world.jobTurns).toHaveLength(3), soon);
     for (const n of [1, 2]) done.get(`Brief ${n}`)!();
-    await vi.waitFor(() => { expect(world.jobTurns).toContain('Brief 4'); expect([1, 2].map((n) => status(world, `Job ${n}`))).toEqual(['deciding', 'deciding']); }, soon);
+    await vi.waitFor(() => { expect(world.jobTurns).toContain('Brief 4'); expect([1, 2].map((n) => status(world, `Job ${n}`))).toEqual(['idle', 'idle']); }, soon);
     await vi.waitFor(() => expect(world.manager.get(bot.chatSessionId!)?.status).toBe('idle'), soon);
     await world.manager.send(bot.chatSessionId!, { text: 'Tell both' });
     await vi.waitFor(() => expect(answers).toHaveLength(2), soon);
@@ -614,7 +631,8 @@ describe('hearing back', () => {
     await withJob(world, 'Build the page');
     await vi.waitFor(() => expect(world.chatTurns.at(-1)).toContain('It left this running in the background: npm run dev.'), soon);
     expect(world.chatTurns.at(-1)).toContain('Built the page.');
-    expect(status(world, 'Build the page')).toBe('deciding');
+    expect(status(world, 'Build the page')).toBe('background');
+    expect(world.service.isJobWorking(world.jobOf('Build the page').id), 'and nobody waits for it').toBe(false);
 
     // A test run it started just now, or a subagent however old, is still work.
     for (const [title, item] of [['Run the tests', background('npm test', Date.now())], ['Ask a helper', background('Explore', Date.now() - 60 * 60_000, { kind: 'subagent' })]] as const) {
@@ -626,7 +644,8 @@ describe('hearing back', () => {
       await vi.waitFor(() => expect(world.jobTurns.at(-1)).toBe(title), soon);
       await new Promise((resolve) => setTimeout(resolve, 250));
       expect(world.chatTurns).toHaveLength(before + 1);
-      expect(status(world, title)).toBe('working');
+      expect(status(world, title), 'shown for what it is').toBe('background');
+      expect(world.service.isJobWorking(world.jobOf(title).id)).toBe(true);
       end();
       await vi.waitFor(() => expect(world.chatTurns.at(-1)).toContain('Built the page.'), soon);
       expect(world.chatTurns.at(-1)).not.toContain('left this running');
@@ -2375,8 +2394,8 @@ describe('ending a job', () => {
     await vi.waitFor(() => expect(Object.keys(world.jobOf('Fix it').seenTurns)).toHaveLength(1), soon);
     await vi.waitFor(() => expect(world.manager.get(chat)?.status).toBe('idle'), soon);
     await world.manager.send(chat, { text: 'Finish it' });
-    await vi.waitFor(() => expect(answers[0]).toContain('nothing was removed: 1 uncommitted file'), soon);
-    expect(answers[0]).toContain('notes.md');
+    await vi.waitFor(() => expect(answers[0]).toContain('Its card says: “1 file was never committed: notes.md. Choose whether to keep or remove it.”'), soon);
+    expect(world.jobOf('Fix it').keep).toBeUndefined();
     await vi.waitFor(() => expect(answers[1]).toContain('cleaned up'), soon);
     expect(await there(job.worktree!.path)).toBe(false);
     expect(world.jobOf('Fix it').ended?.outcome).toBe('landed');
@@ -2409,11 +2428,18 @@ describe('ending a job', () => {
     const { job } = await withJob(world);
     await vi.waitFor(() => expect(Object.keys(world.jobOf('Fix the flicker').seenTurns)).toHaveLength(1), soon);
     const folder = job.worktree!.path;
-    git(world.repo, 'worktree', 'lock', folder);
-    expect(await world.service.jobAction(job.id, 'drop')).toContain('nothing was removed');
-    git(world.repo, 'worktree', 'unlock', folder);
+    // The first try gets as far as its restore point.
+    const inner = path.join(folder, 'node_modules', 'inner');
+    git(world.repo, 'worktree', 'add', '-q', '--detach', inner);
+    expect(await world.service.jobAction(job.id, 'drop')).toContain('not cleaned up: Another copy of the project lies inside');
+    expect(world.service.snapshot().restore).toHaveLength(1);
+    git(world.repo, 'worktree', 'remove', inner);
     const later = await world.commit(folder, 'later.txt', 'later\n');
+    // Nobody agreed to lose that one yet.
     await world.service.jobAction(job.id, 'clean');
+    expect(world.jobOf('Fix the flicker').cleanup).toMatchObject({ state: 'blocked', reason: expect.stringContaining('Something was added after you chose to remove this') });
+    expect(await there(folder)).toBe(true);
+    await world.service.jobAction(job.id, 'remove');
     expect(world.jobOf('Fix the flicker').cleanup?.state).toBe('done');
     const point = world.service.snapshot().restore.find((entry) => entry.sha === later);
     expect(point, 'the newest commit has a restore point').toBeDefined();
@@ -2427,9 +2453,11 @@ describe('ending a job', () => {
     world.job = async ({ meta, say }) => { await world.commit(meta.cwd, 'first.txt', 'first\n'); say('Done.'); };
     const { job } = await withJob(world);
     await vi.waitFor(() => expect(Object.keys(world.jobOf('Fix the flicker').seenTurns)).toHaveLength(1), soon);
-    git(world.repo, 'worktree', 'lock', job.worktree!.path);
+    const inner = path.join(job.worktree!.path, 'node_modules', 'inner');
+    git(world.repo, 'worktree', 'add', '-q', '--detach', inner);
     await world.service.jobAction(job.id, 'drop');
-    git(world.repo, 'worktree', 'unlock', job.worktree!.path);
+    expect(world.service.snapshot().restore).toHaveLength(1);
+    git(world.repo, 'worktree', 'remove', inner);
     const day = 24 * 60 * 60_000;
     world.clock.now += 29 * day;
     expect(await world.service.jobAction(job.id, 'clean')).toContain('kept for 30 days');
@@ -2442,7 +2470,7 @@ describe('ending a job', () => {
     await vi.waitFor(() => expect(Object.keys(world.jobOf('Fix the flicker').seenTurns)).toHaveLength(1), soon);
     const mine = await world.manager.create({ title: 'My own look', config: { harness: 'claude', projectRoot: world.repo, permissionMode: 'ask' }, checkoutBranch: job.worktree!.branch });
     expect(mine.cwd).toBe(job.worktree!.path);
-    expect(await world.service.jobAction(job.id, 'drop')).toContain('“My own look”, is using its worktree');
+    expect(await world.service.jobAction(job.id, 'drop')).toContain('“My own look” still uses its folder. Archive that session');
     expect(await there(job.worktree!.path)).toBe(true);
     expect(status(world, 'Fix the flicker')).toBe('needs-you');
     await world.manager.setArchived(mine.id, true);
@@ -2657,33 +2685,162 @@ describe('after a restart', () => {
     expect(third.chatTurns, 'and only once').toEqual([]);
   });
 
-  it.each([['the job', 'nothing'], ['its session', 'nothing'], ['its session', 'an error'], ['both its sessions', 'nothing']])('does not have a job carried on after a restart when you had just stopped %s (its harness says %s about it)', async (what, says) => {
+  const STOPS = [['the job', 'nothing'], ['its session', 'nothing'], ['its session', 'an error'], ['both its sessions', 'nothing'], ['its session, which asked you something,', 'nothing'], ['its session, which asked you something,', 'an error']] as const;
+  /** A job that was stopped in the middle of a turn, and the app closed before its bot was told. */
+  async function justStopped(what: typeof STOPS[number][0], says: typeof STOPS[number][1]): Promise<{ world: World; chat: string }> {
     const world = await makeWorld();
     world.leavesOpen = says === 'nothing';
     world.stopsFail = says === 'an error';
-    world.job = ({ say }) => { say('Half done.'); return new Promise<void>(() => undefined); };
+    const asks = what === 'its session, which asked you something,';
+    world.job = async ({ say, ctx }) => {
+      say('Half done.');
+      if (asks) await ctx.requestApproval({ kind: 'command', title: 'Delete the folder?', options: [{ id: 'deny', label: 'No', kind: 'deny' }] });
+      await new Promise(() => undefined);
+    };
     const { chat, job } = await withJob(world);
-    await vi.waitFor(() => expect(world.manager.get(chat)?.status).toBe('idle'), soon);
+    await eventually(() => expect(world.manager.get(chat)?.status).toBe('idle'));
+    if (asks) await eventually(() => expect(world.manager.get(job.sessionIds[0]!)?.status).toBe('awaiting'));
     if (what === 'both its sessions') {
       world.chat = async ({ text, call }) => { if (text.endsWith('Get it reviewed')) await call('add_session', { job: job.id, brief: 'Review it' }); };
       await world.manager.send(chat, { text: 'Get it reviewed' });
-      await vi.waitFor(() => expect(world.jobTurns.at(-1)).toBe('Review it'), soon);
+      await eventually(() => expect(world.jobTurns.at(-1)).toBe('Review it'));
       // The first stop has been told by the time of the second.
       await world.manager.stop(world.jobOf('Fix the flicker').sessionIds[1]!);
-      await vi.waitFor(() => expect(Object.keys(world.jobOf('Fix the flicker').seenTurns)).toHaveLength(1), soon);
-      await vi.waitFor(() => expect(world.manager.get(chat)?.status).toBe('idle'), soon);
+      await eventually(() => expect(Object.keys(world.jobOf('Fix the flicker').seenTurns)).toHaveLength(1));
+      await eventually(() => expect(world.manager.get(chat)?.status).toBe('idle'));
     }
     // Closed before the app has got round to telling the bot.
     vi.spyOn(Reflect.get(world.service, 'jobs') as { onTurn(): void }, 'onTurn').mockImplementation(() => undefined);
     if (what === 'the job') await world.service.jobAction(job.id, 'stop');
     else await world.manager.stop(job.sessionIds[0]!);
+    return { world, chat };
+  }
+  /** What the bot is told of it. */
+  const STOPPED = /^Its session was stopped\.[^]*Half done\./;
+  const isFiled = (world: World) => eventually(() => expect(world.state().events.map(({ text, quiet }) => ({ text, quiet }))).toContainEqual({ text: expect.stringMatching(STOPPED), quiet: true }));
+
+  it.each(STOPS)('does not have a job carried on after a restart when you had just stopped %s (its harness says %s about it)', async (what, says) => {
+    const { world, chat } = await justStopped(what, says);
     const again = await world.restart();
+    await isFiled(again);
+    // News that wakes a bot does so a few milliseconds after it is on file.
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(again.chatTurns, 'no reason to wake it').toEqual([]);
     expect(again.jobTurns).toEqual([]);
     await again.manager.send(chat, { text: 'What happened?' });
-    await vi.waitFor(() => expect(again.chatTurns[0]).toMatch(/Its session was stopped\.[^]*Half done\./), soon);
+    await eventually(() => expect(again.chatTurns).toHaveLength(1));
+    expect(again.chatTurns[0]).toMatch(/Its session was stopped\.[^]*Half done\.[^]*What happened\?$/);
     expect(again.chatTurns[0]).not.toContain('Vocs Code closed');
+  });
+
+  it.each(STOPS)('says that you had just stopped %s when you write before the app has caught up after a restart (its harness says %s about it)', async (what, says) => {
+    const { world, chat } = await justStopped(what, says);
+    let found = () => {};
+    const wait = new Promise<void>((resolve) => { found = resolve; });
+    const again = await world.restart({ looking: () => wait });
+    again.chat = async ({ text, call }) => { if (text.endsWith('What happened?')) again.chatTurns.push((await call('list_jobs')).text); };
+    await again.manager.send(chat, { text: 'What happened?' });
+    await eventually(() => expect(again.chatTurns).toHaveLength(2));
+    expect(again.state().events.some(({ text }) => STOPPED.test(text)), 'that takes longer').toBe(false);
+    // Of two, the app may not have found out yet which one is still to be told.
+    const line = what === 'both its sessions' ? /"Fix the flicker" in repo: (?:It|One of its sessions) was stopped\./ : /"Fix the flicker" in repo: It was stopped\./;
+    for (const seen of again.chatTurns) expect(seen).toMatch(line);
+    found();
+    await isFiled(again);
+    await eventually(() => expect(again.manager.get(chat)?.status).toBe('idle'));
+    // What it said until then is no reason to wake the bot, and comes with the next message.
+    await again.manager.send(chat, { text: 'And now?' });
+    await eventually(() => expect(again.chatTurns).toHaveLength(3));
+    expect(again.chatTurns[2]).toMatch(/Its session was stopped\.[^]*Half done\.[^]*And now\?$/);
+    expect(again.chatTurns[2]).toContain('"Fix the flicker" in repo: It was stopped. Nothing is running');
+    expect(again.jobTurns).toEqual([]);
+  });
+
+  it('says so until the last of its sessions is on file, and not again for one that just finishes', async () => {
+    const world = await makeWorld();
+    world.leavesOpen = true;
+    let done = () => {};
+    world.job = ({ text, say }) => { say(`${text}: half done.`); return new Promise<void>((resolve) => { done = resolve; }); };
+    const { chat, job } = await withJob(world);
+    world.chat = async ({ text, call }) => { if (text.endsWith('Get it reviewed')) await call('add_session', { job: job.id, brief: 'Review it' }); };
+    await eventually(() => expect(world.manager.get(chat)?.status).toBe('idle'));
+    await world.manager.send(chat, { text: 'Get it reviewed' });
+    await eventually(() => expect(world.jobTurns.at(-1)).toBe('Review it'));
+    await eventually(() => expect(world.manager.get(chat)?.status).toBe('idle'));
+    vi.spyOn(Reflect.get(world.service, 'jobs') as { onTurn(): void }, 'onTurn').mockImplementation(() => undefined);
+    await world.service.jobAction(job.id, 'stop');
+    // GitHub answers for the first of the two, and then for a while no more.
+    let looks = 0;
+    let found = () => {};
+    const never = new Promise<void>((resolve) => { found = resolve; });
+    const again = await world.restart({ looking: async () => { if (looks++) await never; } });
+    await eventually(() => expect(again.state().events).toHaveLength(1));
+    await again.manager.send(chat, { text: 'What happened?' });
+    await eventually(() => expect(again.chatTurns).toHaveLength(1));
+    expect(again.chatTurns[0]).toMatch(/in repo: One of its sessions was stopped\.[^]*Its session was stopped\./);
+    found();
+    await eventually(() => expect(again.state().events.map(({ text }) => text)).toContainEqual(expect.stringMatching(/^Session 2 was stopped\./)));
+
+    // One is stopped and told, and the other finishes by itself.
+    await eventually(() => expect(again.manager.get(chat)?.status).toBe('idle'));
+    const [first, second] = job.sessionIds.concat(again.jobOf('Fix the flicker').sessionIds[1]!);
+    again.job = world.job;
+    await again.manager.send(first!, { text: 'Go on' });
+    await eventually(() => expect(again.jobTurns.at(-1)).toBe('Go on'));
+    // The other one has nothing to stop, so nothing more is to come of that.
+    await again.service.jobAction(job.id, 'stop');
+    await eventually(() => expect(again.state().events.some(({ text }) => text.includes('Go on: half done.'))).toBe(true));
+    expect(again.jobOf('Fix the flicker').halted).toBeUndefined();
+    await again.manager.send(second!, { text: 'Go on too' });
+    await eventually(() => expect(again.jobTurns.at(-1)).toBe('Go on too'));
+    // This turn is over sooner than the start of it is saved, which no real one is.
+    await eventually(() => expect(again.jobOf('Fix the flicker').stopped).toBeUndefined());
+    const wait = new Promise<void>((resolve) => { found = resolve; });
+    again.looking = () => wait;
+    done();
+    await eventually(() => expect(again.manager.get(second!)?.status).toBe('idle'));
+    await again.manager.send(chat, { text: 'And now?' });
+    await eventually(() => expect(again.chatTurns.at(-1)).toMatch(/And now\?$/));
+    expect(again.chatTurns.at(-1)).toContain('in repo: Nothing is running');
+    found();
+  });
+
+  it('says so for a job you stopped again, when only the first stop is on file by then', async () => {
+    const { world, chat } = await justStopped('its session', 'nothing');
+    const waits: (() => void)[] = [];
+    const again = await world.restart({ looking: () => new Promise((resolve) => { waits.push(resolve); }) });
+    await eventually(() => expect(waits).toHaveLength(1));
+    const session = again.jobOf('Fix the flicker').sessionIds[0]!;
+    again.job = ({ say }) => { say('Further on.'); return new Promise<void>(() => undefined); };
+    await again.manager.send(session, { text: 'Go on' });
+    await eventually(() => expect(again.jobTurns).toHaveLength(1));
+    await again.manager.stop(session);
+    // GitHub answers what was asked for the first stop, and nothing after that.
+    waits[0]!();
+    await isFiled(again);
+    await again.manager.send(chat, { text: 'What happened?' });
+    await eventually(() => expect(again.chatTurns).toHaveLength(1));
+    expect(again.chatTurns[0]).toMatch(/in repo: It was stopped\.[^]*Half done\./);
+    expect(again.jobOf('Fix the flicker').halted, 'the second is saved as well').toBe(true);
+    again.looking = undefined;
+    for (const go of waits) go();
+    await eventually(() => expect(again.state().events.some(({ text }) => text.includes('Further on.'))).toBe(true));
+    expect(again.jobOf('Fix the flicker').halted).toBeUndefined();
+  });
+
+  it('says that you just stopped a job when you write before that is on file, without a restart too', async () => {
+    const world = await makeWorld();
+    world.job = ({ say }) => { say('Half done.'); return new Promise<void>(() => undefined); };
+    const { chat, job } = await withJob(world);
+    await eventually(() => expect(world.manager.get(chat)?.status).toBe('idle'));
+    let found = () => {};
+    const wait = new Promise<void>((resolve) => { found = resolve; });
+    world.looking = () => wait;
+    await world.manager.stop(job.sessionIds[0]!);
+    await world.manager.send(chat, { text: 'What happened?' });
+    await eventually(() => expect(world.chatTurns.at(-1)).toMatch(/It was stopped\.[^]*What happened\?$/));
+    found();
+    await isFiled(world);
   });
 
   it.each([false, true])('has a job carried on after a restart when you had cut in with a message, which is no stop (its harness says nothing: %s)', async (silent) => {

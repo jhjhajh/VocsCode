@@ -332,9 +332,10 @@ describe.runIf(enabled)('electron e2e: bots', () => {
       const answered = new Promise<void>((resolve) => { answer = resolve; });
       return { begun: false, answered, answer };
     };
-    const orders = { 'Look at the header too': step(), 'Undo the migration first': step(), 'Leave the migration in after all': step() };
-    const [header, undo, leave] = Object.values(orders) as [ReturnType<typeof step>, ReturnType<typeof step>, ReturnType<typeof step>];
+    const orders = { 'Look at the header too': step(), 'Undo the migration first': step(), 'Fix the spacing now': step(), 'Leave the migration in after all': step() };
+    const [header, undo, spacing, leave] = Object.values(orders) as [ReturnType<typeof step>, ReturnType<typeof step>, ReturnType<typeof step>, ReturnType<typeof step>];
     const asked: string[] = [];
+    const replies: string[] = [];
     await open({
       answer: async (turn) => {
         if (!isBot(turn)) {
@@ -349,7 +350,12 @@ describe.runIf(enabled)('electron e2e: bots', () => {
           return fix(turn, 'footer.ts', 'fixed', 'Fix the footer');
         }
         if (turn.prompt.endsWith('Fix the footer, please')) return turn.step ? { text: 'On it.' } : { calls: [{ tool: 'start_job', args: { project: 'desktop', title: 'Fix the footer', brief: 'The footer is broken.' } }] };
-        if (turn.prompt.endsWith('Tell it to undo the migration')) return turn.step ? { text: turn.results[0]! } : { calls: [{ tool: 'message_job', args: { job: jobIn(turn.prompt), text: 'Undo the migration first' } }] };
+        if (turn.prompt.endsWith('Tell it to undo the migration')) return turn.step ? { text: turn.results[0]! } : { calls: [{ tool: 'message_job', args: { job: jobIn(turn.prompt), text: 'Undo the migration first', mode: 'queue' } }] };
+        if (turn.prompt.endsWith('Tell it to fix the spacing now')) {
+          if (!turn.step) return { calls: [{ tool: 'message_job', args: { job: jobIn(turn.prompt), text: 'Fix the spacing now' } }] };
+          replies.push(turn.results[0]!);
+          return { text: turn.results[0]! };
+        }
         // From here on this bot can't wait to merge.
         if (!header.begun || !turn.prompt.includes('Updates from Vocs Code')) return { text: 'Noted.' };
         if (!turn.step) return { calls: [{ tool: 'request_merge', args: { job: jobIn(turn.prompt), summary: 'Checked.' } }] };
@@ -378,6 +384,14 @@ describe.runIf(enabled)('electron e2e: bots', () => {
     await expect.poll(() => undo.begun, soon).toBe(true);
     await expect.poll(() => asked.length, soon).toBe(1);
     expect(asked[0]).toContain('still working');
+
+    // By default, message_job steers an active turn right away instead of queuing behind it.
+    await send(chat, 'Tell it to fix the spacing now');
+    await expect.poll(() => replies.length, soon).toBe(1);
+    expect(replies[0]).toMatch(/steering/i);
+    await expect.poll(() => spacing.begun, soon).toBe(true);
+    await expect.poll(async () => (await world!.invoke('sessions:transcript', { id: session })).some((item) => item.kind === 'user' && item.text === 'Fix the spacing now' && item.bot?.kind === 'message'), soon).toBe(true);
+    expect(await merged()).toBe(false);
 
     await send(session, 'Leave the migration in after all', 'steer');
     await expect.poll(() => leave.begun, soon).toBe(true);
@@ -803,6 +817,113 @@ describe.runIf(enabled)('electron e2e: bots', () => {
       await expect.poll(() => tab(world!.win, name).getAttribute('aria-pressed')).toBe('true');
       expect(await world!.win.getByTestId('session-row').count()).toBe(0);
     }
+  }, 240_000);
+
+  it('B-47: puts a bot’s chat and its jobs beside a session, from the Bots list, and a fresh conversation where the old one was', async () => {
+    const task = 'Cache the toolbar icons';
+    const { win, shot } = await open({
+      settings: { uiMode: 'standard', theme: 'light', sidebarView: 'bots' },
+      answer: (turn) => {
+        if (!isBot(turn)) return { text: turn.prompt.includes(`Do this: ${task}`) ? 'The icons are cached now.' : 'Here are the release notes.' };
+        if (turn.prompt.endsWith(`Start: ${task}`)) return turn.step ? { text: 'On it.' } : { calls: [{ tool: 'start_job', args: { project: 'desktop', title: task, brief: `Do this: ${task}` } }] };
+        return { text: 'Noted.' };
+      }
+    });
+    await win.setViewportSize({ width: 1600, height: 900 });
+    const send = (id: string, text: string) => world!.invoke('sessions:send', { id, input: { text, mode: 'now' } });
+    const notes = await world!.invoke('sessions:create', { title: 'Release notes', config: { harness: 'claude', projectRoot: world!.project, permissionMode: 'ask' } });
+    const { chatSessionId } = await world!.invoke('bots:create', { name: 'Desktop Dev', role: '', color: 'blue', harness: 'claude', projects: 'all', permissionMode: 'full-auto', merge: 'ask', proactivity: 'jobs', hours: { from: 0, to: 24 } });
+    await send(notes.id, 'Write the release notes');
+    await send(chatSessionId!, `Start: ${task}`);
+    const tree = win.getByRole('tree', { name: 'Bots and their jobs' });
+    const row = (name: string) => tree.getByRole('treeitem', { name: new RegExp(`^${name},`) });
+    await row(task).waitFor(soon);
+    await expect.poll(async () => (await jobs())[0]?.sessionIds.length, soon).toBe(1);
+    const work = (await jobs())[0]!.sessionIds[0]!;
+    await tab(win, 'Recent').click();
+    await win.locator(`.session-row[data-session-id="${notes.id}"]`).click();
+    await win.locator('.transcript').getByText('Here are the release notes.').waitFor(soon);
+    await tab(win, 'Bots').click();
+
+    const pane = (at: number) => win.getByTestId('session-pane').nth(at);
+    const shown = () => win.getByTestId('session-pane').getByTestId('session-title').allTextContents();
+    const marked = () => tree.locator('.in-pane').evaluateAll((items) => items.map((item) => item.getAttribute('data-session-id')));
+    /** A real drag with the mouse, held over the pane until it says where the session would go. */
+    const drag = async (name: string, at: number, x: number, zone: string) => {
+      await row(name).hover();
+      await win.mouse.down();
+      const box = (await pane(at).boundingBox())!;
+      const to = [box.x + box.width * x, box.y + box.height / 2] as const;
+      await win.mouse.move(to[0] - 30, to[1], { steps: 6 });
+      await win.mouse.move(...to, { steps: 4 });
+      await pane(at).locator(`.pane-drop-${zone}`).waitFor();
+      if (zone === 'right') await shot('split-drag');
+      await win.mouse.up();
+      await pane(at).locator('.pane-drop').waitFor({ state: 'detached' });
+    };
+    await drag('Desktop Dev', 0, 0.95, 'right');
+    await expect.poll(shown, soon).toEqual([expect.stringContaining('Release notes'), 'Desktop Dev']);
+    await pane(1).getByText('On it.', { exact: true }).waitFor(soon);
+    expect(await marked(), 'the active one has its own marker').toEqual([]);
+    await pane(0).locator('.transcript').click();
+    await expect.poll(marked).toEqual([chatSessionId]);
+    await win.locator('.composer-box').first().hover();
+    await shot('split-standard');
+
+    // Dropped on the other pane it changes places; a job takes the pane it is dropped on.
+    await drag('Desktop Dev', 0, 0.5, 'center');
+    await expect.poll(shown).toEqual(['Desktop Dev', expect.stringContaining('Release notes')]);
+    await drag(task, 1, 0.5, 'center');
+    await expect.poll(async () => (await shown())[0]).toBe('Desktop Dev');
+    await pane(1).getByText('The icons are cached now.').waitFor(soon);
+    await pane(0).locator('.transcript').click();
+    await expect.poll(marked).toEqual([work]);
+
+    // The menu and the key do it without a drag.
+    await pane(0).getByRole('button', { name: 'Close pane' }).click();
+    await expect.poll(() => win.getByTestId('session-pane').count()).toBe(1);
+    await row('Desktop Dev').click({ button: 'right' });
+    await win.getByRole('menuitem', { name: /Open to the side/ }).click();
+    await expect.poll(async () => (await shown())[1]).toBe('Desktop Dev');
+    await pane(0).locator('.transcript').click();
+    await row(task).click({ modifiers: [process.platform === 'darwin' ? 'Meta' : 'Control'] });
+    await expect.poll(async () => (await shown())[0], { message: 'the one on the left moves to the right' }).toBe('Desktop Dev');
+    await tab(win, 'Recent').click();
+    await win.locator(`.session-row[data-session-id="${notes.id}"]`).click();
+    await expect.poll(shown).toEqual(['Desktop Dev', expect.stringContaining('Release notes')]);
+    await tab(win, 'Bots').click();
+    await expect.poll(marked).toEqual([chatSessionId]);
+
+    await world!.invoke('settings:update', { uiMode: 'zen' });
+    await win.locator('html[data-ui="zen"]').waitFor();
+    await tree.hover();
+    await win.locator('.sidebar').evaluate((side) => Promise.all(side.getAnimations({ subtree: true }).filter((animation) => animation instanceof CSSTransition).map((animation) => animation.finished)));
+    expect(await tree.locator('.in-pane').evaluate((item) => getComputedStyle(item).boxShadow), 'Zen marks it too').toContain('inset');
+    await shot('split-zen-list');
+    await win.locator('.composer-box').first().hover();
+    await win.locator('.sidebar').evaluate((side) => Promise.all(side.getAnimations({ subtree: true }).filter((animation) => animation instanceof CSSTransition).map((animation) => animation.finished)));
+    await shot('split-zen');
+    await world!.invoke('settings:update', { uiMode: 'standard' });
+    await win.locator('html[data-ui="zen"]').waitFor({ state: 'detached' });
+
+    // A fresh conversation takes the pane of the old one, at the size it had.
+    const divider = (await win.locator('.pane-divider').boundingBox())!;
+    await win.mouse.move(divider.x + divider.width / 2, divider.y + 200);
+    await win.mouse.down();
+    await win.mouse.move(divider.x + 80, divider.y + 200, { steps: 6 });
+    await win.mouse.up();
+    await pane(0).locator('.transcript').click();
+    await win.getByRole('button', { name: 'Memory', exact: true }).click();
+    const width = (await pane(0).boundingBox())!.width;
+    await win.getByRole('button', { name: 'Start fresh' }).click();
+    await win.getByRole('dialog').getByRole('button', { name: 'Start fresh' }).click();
+    await expect.poll(async () => (await world!.invoke('sessions:get', { id: chatSessionId! }))?.archived, soon).toBe(true);
+    await expect.poll(() => pane(0).getByText('On it.', { exact: true }).count(), soon).toBe(0);
+    expect(await shown()).toEqual(['Desktop Dev', expect.stringContaining('Release notes')]);
+    expect(await pane(0).getAttribute('class')).toContain('active');
+    expect(Math.abs((await pane(0).boundingBox())!.width - width)).toBeLessThan(2);
+    await pane(1).getByText('Here are the release notes.').waitFor();
+    await shot('split-fresh');
   }, 240_000);
 
   it('B-40 to B-42: keeps finished work calmly, asks about forgotten files, and removes what it kept with a restore point', async () => {
